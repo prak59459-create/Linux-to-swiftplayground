@@ -55,7 +55,7 @@ final class FramebufferUIView: UIView, UIKeyInput {
         scroll.allowedTouchTypes = []
         addGestureRecognizer(scroll)
 
-        observer = NotificationCenter.default.addObserver(forName: .swiftLinuxToggleKeyboard, object: nil, queue: .main) { [weak self] note in
+        observer = NotificationCenter.default.addObserver(forName: .swiftLinuxToggleDisplayKeyboard, object: nil, queue: .main) { [weak self] note in
             guard let self = self, let id = note.object as? UUID, id == self.session.id, self.window != nil else { return }
             if self.isFirstResponder { self.resignFirstResponder() } else { self.becomeFirstResponder() }
         }

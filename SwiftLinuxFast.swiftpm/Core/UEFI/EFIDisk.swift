@@ -121,23 +121,27 @@ extension UEFIFirmware {
     }
 
     func blockRead(_ h: Hart, _ d: EFIBlockDevice) {
-        let lba = h.x[12], size = Int(h.x[13]), buf = h.x[14]
+        let lba = h.x[12], buf = h.x[14]
+        guard let size = size(h.x[13]), lba < (1 << 40) else { ret(h, EFIStatus.invalidParameter); return }
         if size % d.blockSize != 0 { ret(h, EFIStatus.badBufferSize); return }
         ret(h, transfer(d, lba * UInt64(d.blockSize), size, buf, write: false))
     }
 
     func blockWrite(_ h: Hart, _ d: EFIBlockDevice) {
-        let lba = h.x[12], size = Int(h.x[13]), buf = h.x[14]
+        let lba = h.x[12], buf = h.x[14]
+        guard let size = size(h.x[13]), lba < (1 << 40) else { ret(h, EFIStatus.invalidParameter); return }
         if size % d.blockSize != 0 { ret(h, EFIStatus.badBufferSize); return }
         ret(h, transfer(d, lba * UInt64(d.blockSize), size, buf, write: true))
     }
 
     func diskRead(_ h: Hart, _ d: EFIBlockDevice) {
-        ret(h, transfer(d, h.x[12], Int(h.x[13]), h.x[14], write: false))
+        guard let n = size(h.x[13]), h.x[12] < (1 << 50) else { ret(h, EFIStatus.invalidParameter); return }
+        ret(h, transfer(d, h.x[12], n, h.x[14], write: false))
     }
 
     func diskWrite(_ h: Hart, _ d: EFIBlockDevice) {
-        ret(h, transfer(d, h.x[12], Int(h.x[13]), h.x[14], write: true))
+        guard let n = size(h.x[13]), h.x[12] < (1 << 50) else { ret(h, EFIStatus.invalidParameter); return }
+        ret(h, transfer(d, h.x[12], n, h.x[14], write: true))
     }
 
     // MARK: - Partition tables

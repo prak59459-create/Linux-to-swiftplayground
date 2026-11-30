@@ -115,7 +115,7 @@ struct DisplayBar: View {
     var body: some View {
         HStack(spacing: 10) {
             BarKey(title: "キーボード", system: "keyboard") {
-                NotificationCenter.default.post(name: .swiftLinuxToggleKeyboard, object: session.id)
+                NotificationCenter.default.post(name: .swiftLinuxToggleDisplayKeyboard, object: session.id)
             }
             BarKey(title: "esc") { session.displayKey(1, down: true); session.displayKey(1, down: false) }
             BarKey(title: "ctrl", highlighted: session.ctrlLatched) { session.ctrlLatched.toggle() }

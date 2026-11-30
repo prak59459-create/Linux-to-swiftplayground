@@ -328,7 +328,7 @@ extension UEFIFirmware {
     func fileRead(_ h: Hart) {
         guard let fh = instances[h.x[10]] as? EFIFileHandle else { ret(h, EFIStatus.invalidParameter); return }
         let sizePtr = h.x[11], buf = h.x[12]
-        let want = Int(r64(sizePtr))
+        let want = Int(min(r64(sizePtr), 1 << 30))
         if fh.entry.isDir {
             if fh.dirEntries == nil {
                 fh.dirEntries = (fh.entry.cluster == 0 && fh.path == "\\") ? fh.fs.listDirectory("\\") : fh.fs.readDirectory(fh.entry.cluster).filter { $0.name != "." && $0.name != ".." }
@@ -392,7 +392,7 @@ extension UEFIFirmware {
             ret(h, EFIStatus.unsupported)
             return
         }
-        let have = Int(r64(sizePtr))
+        let have = Int(min(r64(sizePtr), 1 << 30))
         w64(sizePtr, UInt64(info.count))
         if have < info.count { ret(h, EFIStatus.bufferTooSmall); return }
         writeBytes(buf, info)

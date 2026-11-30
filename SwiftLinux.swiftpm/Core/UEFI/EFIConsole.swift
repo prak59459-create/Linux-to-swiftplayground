@@ -261,13 +261,28 @@ public final class EFIConsole {
         return keys.removeFirst()
     }
 
+    /// Busy-polling detection: boot loaders often spin on ReadKeyStroke.
+    private var emptyReads = 0
+    private var emptyWindowStart: UInt64 = 0
+
     func readKey(_ h: Hart, ex: Bool) {
         guard let k = nextKey() else {
             if let e = fw.events[keyEvent] { e.signaled = false }
             if let e = fw.events[keyEventEx] { e.signaled = false }
+            let now = Machine.monotonicNs()
+            if now &- emptyWindowStart > 100_000_000 {
+                emptyWindowStart = now
+                emptyReads = 0
+            }
+            emptyReads += 1
+            if emptyReads > 20 {
+                // Throttle: sleep a little (woken early by input) instead of burning the CPU.
+                fw.machine?.requestIdle(ms: 8)
+            }
             fw.ret(h, EFIStatus.notReady)
             return
         }
+        emptyReads = 0
         let p = h.x[11]
         fw.w16(p, k.scan)
         fw.w16(p + 2, k.char)
@@ -338,9 +353,14 @@ public final class EFIGraphicsOutput {
 
     func blt(_ h: Hart) {
         let buf = fw.arg(h, 1), op = fw.arg(h, 2)
-        let sx = Int(fw.arg(h, 3)), sy = Int(fw.arg(h, 4)), dx = Int(fw.arg(h, 5)), dy = Int(fw.arg(h, 6))
-        let w = Int(fw.arg(h, 7)), hgt = Int(fw.arg(h, 8))
-        var delta = Int(fw.arg(h, 9))
+        let lim: UInt64 = 1 << 16
+        let args = (3...9).map { fw.arg(h, $0) }
+        if args[0..<6].contains(where: { $0 > lim }) || args[6] > (1 << 24) {
+            fw.ret(h, EFIStatus.invalidParameter); return
+        }
+        let sx = Int(args[0]), sy = Int(args[1]), dx = Int(args[2]), dy = Int(args[3])
+        let w = Int(args[4]), hgt = Int(args[5])
+        var delta = Int(args[6])
         if delta == 0 { delta = w * 4 }
         guard w > 0, hgt > 0, let fb = fw.bus.hostPointer(MemMap.fbBase, length: UInt64(width * height * 4)) else {
             fw.ret(h, EFIStatus.success); return

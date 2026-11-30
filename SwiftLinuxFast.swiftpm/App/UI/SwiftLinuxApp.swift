@@ -23,4 +23,5 @@ struct SwiftLinuxApp: App {
 
 extension Notification.Name {
     static let swiftLinuxToggleKeyboard = Notification.Name("SwiftLinuxToggleKeyboard")
+    static let swiftLinuxToggleDisplayKeyboard = Notification.Name("SwiftLinuxToggleDisplayKeyboard")
 }

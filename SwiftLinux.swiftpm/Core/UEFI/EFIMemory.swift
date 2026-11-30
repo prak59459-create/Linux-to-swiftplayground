@@ -78,7 +78,7 @@ public final class EFIMemoryMap {
 
     /// AllocatePages. allocType: 0 = AnyPages, 1 = MaxAddress, 2 = Address.
     public func allocatePages(allocType: Int, type: EFIMemoryType, pages: UInt64, address: UInt64, align: UInt64 = 4096) -> UInt64? {
-        if pages == 0 { return nil }
+        if pages == 0 || pages > (1 << 36) { return nil }
         let size = pages * 4096
         switch allocType {
         case 2:
@@ -100,12 +100,14 @@ public final class EFIMemoryMap {
     }
 
     public func freePages(_ address: UInt64, _ pages: UInt64) -> Bool {
+        if pages == 0 || pages > (1 << 36) { return false }
         guard let r = regions.first(where: { $0.start <= address && $0.end >= address + pages * 4096 }),
               r.type != .conventional else { return false }
         return carve(address, pages, .conventional, requireType: nil)
     }
 
     public func allocatePool(type: EFIMemoryType, size: UInt64) -> UInt64? {
+        if size > (1 << 40) { return nil }
         let pages = (max(size, 1) + 4095) / 4096
         guard let a = allocatePages(allocType: 0, type: type, pages: pages, address: 0) else { return nil }
         pools[a] = pages

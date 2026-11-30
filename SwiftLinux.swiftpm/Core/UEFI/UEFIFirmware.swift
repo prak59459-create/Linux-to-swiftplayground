@@ -128,8 +128,13 @@ public final class UEFIFirmware: FirmwareHost {
     func w32(_ a: UInt64, _ v: UInt32) { bus.write32(phys(a), v) }
     func w64(_ a: UInt64, _ v: UInt64) { bus.write64(phys(a), v) }
 
+    /// Convert a guest-provided size to Int, rejecting values above `limit`.
+    func size(_ v: UInt64, limit: Int = 1 << 30) -> Int? {
+        return v <= UInt64(limit) ? Int(v) : nil
+    }
+
     func readBytes(_ a: UInt64, _ n: Int) -> [UInt8] {
-        if n <= 0 { return [] }
+        if n <= 0 || n > (1 << 30) { return [] }
         if (hart.s.pointee.satp >> 60) == 0 { return bus.readData(a, n) ?? [UInt8](repeating: 0, count: n) }
         return hart.readVirtual(a, n) ?? [UInt8](repeating: 0, count: n)
     }
@@ -455,7 +460,8 @@ public final class UEFIFirmware: FirmwareHost {
         })
         bus.write64(rngProto + 8, gate { [unowned self] h in
             // GetRNG(this, algo*, len, buf)
-            let len = Int(h.x[12]), buf = h.x[13]
+            let buf = h.x[13]
+            guard let len = self.size(h.x[12], limit: 1 << 20) else { self.ret(h, EFIStatus.invalidParameter); return }
             var g = SystemRandomNumberGenerator()
             var bytes = [UInt8](repeating: 0, count: len)
             for i in 0..<len { bytes[i] = UInt8.random(in: 0...255, using: &g) }
@@ -617,8 +623,8 @@ public final class UEFIFirmware: FirmwareHost {
     }
 
     func bsWaitForEvent(_ h: Hart) {
-        let n = Int(h.x[10]), arr = h.x[11], idxPtr = h.x[12]
-        if n == 0 { ret(h, EFIStatus.invalidParameter); return }
+        let arr = h.x[11], idxPtr = h.x[12]
+        guard let n = size(h.x[10], limit: 4096), n > 0 else { ret(h, EFIStatus.invalidParameter); return }
         console.pumpInput()
         for i in 0..<n {
             let id = r64(arr + UInt64(8 * i))
@@ -879,13 +885,15 @@ public final class UEFIFirmware: FirmwareHost {
     // MARK: - Misc services
 
     func bsCalculateCrc32(_ h: Hart) {
-        let data = readBytes(h.x[10], Int(h.x[11]))
+        guard let n = size(h.x[11]) else { ret(h, EFIStatus.invalidParameter); return }
+        let data = readBytes(h.x[10], n)
         w32(h.x[12], CRC32.checksum(data))
         ret(h, EFIStatus.success)
     }
 
     func bsCopyMem(_ h: Hart) {
-        let dst = h.x[10], src = h.x[11], len = Int(h.x[12])
+        let dst = h.x[10], src = h.x[11]
+        guard let len = size(h.x[12]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
             if let s = bus.hostPointer(phys(src), length: UInt64(len)), let d = bus.hostPointer(phys(dst), length: UInt64(len)) {
                 memmove(d, s, len)
@@ -897,7 +905,8 @@ public final class UEFIFirmware: FirmwareHost {
     }
 
     func bsSetMem(_ h: Hart) {
-        let buf = h.x[10], len = Int(h.x[11]), v = UInt8(truncatingIfNeeded: h.x[12])
+        let buf = h.x[10], v = UInt8(truncatingIfNeeded: h.x[12])
+        guard let len = size(h.x[11]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
             if let d = bus.hostPointer(phys(buf), length: UInt64(len)) { memset(d, Int32(v), len) }
             else { writeBytes(buf, [UInt8](repeating: v, count: len)) }
@@ -970,8 +979,10 @@ public final class UEFIFirmware: FirmwareHost {
 
     func rtSetVirtualAddressMap(_ h: Hart) {
         if virtualMap != nil || !exitedBootServices { ret(h, EFIStatus.unsupported); return }
-        let mapSize = Int(h.x[10]), descSize = Int(h.x[11]), mapPtr = h.x[13]
-        guard descSize >= 40 else { ret(h, EFIStatus.invalidParameter); return }
+        let mapPtr = h.x[13]
+        guard let mapSize = size(h.x[10], limit: 1 << 20), let descSize = size(h.x[11], limit: 4096), descSize >= 40 else {
+            ret(h, EFIStatus.invalidParameter); return
+        }
         var map: [(UInt64, UInt64, UInt64)] = []
         let raw = readBytes(mapPtr, mapSize)
         var o = 0
@@ -1043,7 +1054,8 @@ public final class UEFIFirmware: FirmwareHost {
 
     func rtSetVariable(_ h: Hart) {
         let name = readUCS2(h.x[10]), guid = readGUID(h.x[11])
-        let attrs = UInt32(truncatingIfNeeded: h.x[12]), size = Int(h.x[13]), data = h.x[14]
+        let attrs = UInt32(truncatingIfNeeded: h.x[12]), data = h.x[14]
+        guard let size = size(h.x[13], limit: 1 << 20) else { ret(h, EFIStatus.outOfResources); return }
         if name.isEmpty { ret(h, EFIStatus.invalidParameter); return }
         if (attrs & 0x30) != 0 { ret(h, EFIStatus.securityViolation); return }  // authenticated writes
         if exitedBootServices && size > 0 && (attrs & 4) == 0 { ret(h, EFIStatus.invalidParameter); return }

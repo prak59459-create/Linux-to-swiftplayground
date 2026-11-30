@@ -313,7 +313,8 @@ public final class Machine {
             return
         }
         stopRequested = false
-        let t = Thread { [unowned self] in self.threadMain() }
+        // The thread keeps the machine alive until it has completely finished.
+        let t = Thread { self.threadMain() }
         t.stackSize = 16 << 20
         t.name = "riscv-hart0"
         t.qualityOfService = .userInitiated
@@ -369,8 +370,8 @@ public final class Machine {
             log("boot failed: \(error)")
             consoleWrite(Array("\r\n[SwiftVM] boot failed: \(error)\r\n".utf8))
             flushConsole()
-            setPower(.poweredOff)
             thread = nil
+            setPower(.poweredOff)
             return
         }
         setPower(.running)
@@ -380,8 +381,6 @@ public final class Machine {
             drainPosted()
             if powerOffRequested {
                 powerOffRequested = false
-                flushConsole()
-                setPower(.poweredOff)
                 break
             }
             if rebootRequested {
@@ -389,7 +388,6 @@ public final class Machine {
                 flushConsole()
                 do { try reset() } catch {
                     log("reboot failed: \(error)")
-                    setPower(.poweredOff)
                     break
                 }
                 continue
@@ -447,7 +445,8 @@ public final class Machine {
         }
         flushConsole()
         thread = nil
-        if powerState != .poweredOff { setPower(.poweredOff) }
+        // Must be the last thing the thread does: observers may release the machine.
+        setPower(.poweredOff)
     }
 
     private func setPower(_ st: PowerState) {
