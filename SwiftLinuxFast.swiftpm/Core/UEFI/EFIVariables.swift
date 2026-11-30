@@ -74,7 +74,7 @@ public final class EFIVariableStore {
 
     public static func parseLoadOption(_ d: [UInt8]) -> LoadOption? {
         guard d.count >= 6 else { return nil }
-        let attrs = UInt32(d[0]) | UInt32(d[1]) << 8 | UInt32(d[2]) << 16 | UInt32(d[3]) << 24
+        let attrs = LE.u32(d, 0)
         let fpLen = Int(d[4]) | (Int(d[5]) << 8)
         var i = 6
         var units = [UInt16]()
@@ -131,7 +131,7 @@ public final class EFIVariableStore {
         var i = 8
         func u32() -> Int? {
             guard i + 4 <= b.count else { return nil }
-            let v = Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24
+            let v = Int(LE.u32(b, i))
             i += 4
             return v
         }

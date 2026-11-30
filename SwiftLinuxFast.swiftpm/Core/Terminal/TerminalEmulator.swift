@@ -8,7 +8,11 @@ public struct TermColor: Equatable {
     public var value: UInt32
     public static let defaultColor = TermColor(value: 256)
     public static func rgb(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> TermColor {
-        return TermColor(value: 0x100_0000 | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b))
+        var v: UInt32 = 0x100_0000
+        v |= UInt32(r) << 16
+        v |= UInt32(g) << 8
+        v |= UInt32(b)
+        return TermColor(value: v)
     }
     public var isDefault: Bool { return value == 256 }
     public var isRGB: Bool { return value >= 0x100_0000 }
@@ -468,16 +472,19 @@ public final class TerminalEmulator {
 
     // MARK: - Output primitives
 
-    static func charWidth(_ c: UInt32) -> Int {
+    /// Code point ranges that occupy two terminal cells (CJK, fullwidth forms, emoji).
+    static let wideRanges: [ClosedRange<UInt32>] = [
+        0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF,
+        0xA000...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60,
+        0xFFE0...0xFFE6, 0x1F300...0x1F64F, 0x1F900...0x1F9FF, 0x20000...0x3FFFD,
+    ]
+
+    public static func charWidth(_ c: UInt32) -> Int {
         if c < 0x1100 { return 1 }
-        if (0x1100...0x115F).contains(c) || (0x2E80...0x303E).contains(c) || (0x3041...0x33FF).contains(c)
-            || (0x3400...0x4DBF).contains(c) || (0x4E00...0x9FFF).contains(c) || (0xA000...0xA4CF).contains(c)
-            || (0xAC00...0xD7A3).contains(c) || (0xF900...0xFAFF).contains(c) || (0xFE30...0xFE4F).contains(c)
-            || (0xFF00...0xFF60).contains(c) || (0xFFE0...0xFFE6).contains(c) || (0x1F300...0x1F64F).contains(c)
-            || (0x1F900...0x1F9FF).contains(c) || (0x20000...0x3FFFD).contains(c) {
-            return 2
-        }
-        if (0x0300...0x036F).contains(c) || (0x200B...0x200F).contains(c) || c == 0xFE0F { return 0 }
+        for r in wideRanges where r.contains(c) { return 2 }
+        if (0x0300...0x036F).contains(c) { return 0 }
+        if (0x200B...0x200F).contains(c) { return 0 }
+        if c == 0xFE0F { return 0 }
         return 1
     }
 

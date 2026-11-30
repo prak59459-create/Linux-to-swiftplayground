@@ -17,7 +17,7 @@ public enum SVMZ {
     }
 
     static func le32(_ b: [UInt8], _ o: Int) -> UInt32 {
-        return UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24
+        return LE.u32(b, o)
     }
 
     /// Decompress raw DEFLATE data into `dst` (exact output size known).
@@ -65,7 +65,7 @@ public enum SVMZ {
                 let data = [UInt8](fh.readData(ofLength: len))
                 guard data.count == len else { throw Failure.corrupt }
                 if flags & 1 != 0 {
-                    data.withUnsafeBytes { memcpy(buf, $0.baseAddress!, min(len, chunk)) }
+                    _ = data.withUnsafeBytes { memcpy(buf, $0.baseAddress!, min(len, chunk)) }
                 } else if !inflate(data, buf, chunk) {
                     throw Failure.corrupt
                 }

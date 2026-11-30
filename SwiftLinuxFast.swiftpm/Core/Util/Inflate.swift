@@ -277,7 +277,7 @@ public enum Gzip {
             var guess = 0
             if pos == 0 {
                 let n = data.count
-                guess = Int(data[n - 4]) | (Int(data[n - 3]) << 8) | (Int(data[n - 2]) << 16) | (Int(data[n - 1]) << 24)
+                guess = Int(LE.u32(data, n - 4))
             }
             var cap = max(guess, (data.count - p) * 4, 1 << 16)
             var produced: Int? = nil

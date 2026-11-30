@@ -412,7 +412,10 @@ public final class UEFIFirmware: FirmwareHost {
         let rtProp = alloc(8, .runtimeServicesData)
         bus.write16(rtProp, 1)
         bus.write16(rtProp + 2, 8)
-        bus.write32(rtProp + 4, 0x1 | 0x2 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000)
+        // GetTime, SetTime, GetVariable, GetNextVariableName, SetVariable, SetVirtualAddressMap,
+        // ConvertPointer, GetNextHighMonotonicCount, ResetSystem, QueryVariableInfo
+        let rtSupported: UInt32 = 0x27F3
+        bus.write32(rtProp + 4, rtSupported)
         setConfigTable(.rtProperties, rtProp)
     }
 

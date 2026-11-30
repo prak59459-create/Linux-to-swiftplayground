@@ -52,7 +52,7 @@ public final class NATStack {
 
     static func be16(_ b: [UInt8], _ o: Int) -> UInt16 { return (UInt16(b[o]) << 8) | UInt16(b[o + 1]) }
     static func be32(_ b: [UInt8], _ o: Int) -> UInt32 {
-        return (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
+        return BE.u32(b, o)
     }
     static func put16(_ b: inout [UInt8], _ o: Int, _ v: UInt16) { b[o] = UInt8(v >> 8); b[o + 1] = UInt8(v & 0xFF) }
     static func put32(_ b: inout [UInt8], _ o: Int, _ v: UInt32) {

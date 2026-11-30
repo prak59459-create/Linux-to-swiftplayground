@@ -217,7 +217,7 @@ public enum DevicePath {
             case (1, 4):
                 parts.append("VenHw(\(EFIGUID(bytes: Array(d.prefix(16)))))")
             case (4, 1):
-                let pn = UInt32(d[0]) | UInt32(d[1]) << 8 | UInt32(d[2]) << 16 | UInt32(d[3]) << 24
+                let pn = LE.u32(d, 0)
                 parts.append("HD(\(pn))")
             case (4, 2):
                 parts.append("CDROM")

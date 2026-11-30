@@ -102,7 +102,12 @@ public final class UART16550: MMIODevice {
         case 6:
             // MSR: report CTS, DSR, DCD (and loopback mapping)
             if (mcr & 0x10) != 0 {
-                v = ((mcr & 0x02) << 3) | ((mcr & 0x01) << 5) | ((mcr & 0x04) << 4) | ((mcr & 0x08) << 4)
+                // loopback: RTS->CTS, DTR->DSR, OUT1->RI, OUT2->DCD
+                let cts: UInt8 = (mcr & 0x02) << 3
+                let dsr: UInt8 = (mcr & 0x01) << 5
+                let ri: UInt8 = (mcr & 0x04) << 4
+                let dcd: UInt8 = (mcr & 0x08) << 4
+                v = cts | dsr | ri | dcd
             } else {
                 v = 0xB0
             }

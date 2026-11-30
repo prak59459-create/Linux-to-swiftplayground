@@ -364,11 +364,14 @@ extension Hart {
         case 0x301: break // misa is read-only here
         case 0x302: s.pointee.medeleg = v & 0xB3FF
         case 0x303: s.pointee.mideleg = v & (IRQ.SSIP | IRQ.STIP | IRQ.SEIP | IRQ.LCOFIP)
-        case 0x304: s.pointee.mie = v & (IRQ.SSIP | IRQ.MSIP | IRQ.STIP | IRQ.MTIP | IRQ.SEIP | IRQ.MEIP | IRQ.LCOFIP)
+        case 0x304:
+            let mieMask: UInt64 = 0x2AAA   // SSIP MSIP STIP MTIP SEIP MEIP LCOFIP
+            s.pointee.mie = v & mieMask
         case 0x305: s.pointee.mtvec = v & ~UInt64(2)
         case 0x306: s.pointee.mcounteren = v & 0xFFFF_FFFF
         case 0x30A:
-            s.pointee.menvcfg = v & ((1 << 63) | 0xF1)
+            let envcfgMask: UInt64 = 0x8000_0000_0000_00F1
+            s.pointee.menvcfg = v & envcfgMask
             updateSstc()
         case 0x320: s.pointee.mcountinhibit = v & 0xFFFF_FFFD
         case 0x323...0x33F: break
@@ -401,7 +404,9 @@ extension Hart {
         // MPP: 2 is reserved -> keep U
         if ((nv & MStatus.MPP) >> MStatus.mppShift) == 2 { nv &= ~MStatus.MPP }
         if (nv & MStatus.FS) == MStatus.FS { nv |= MStatus.SD } else { nv &= ~MStatus.SD }
-        nv = (nv & ~(MStatus.UXL | MStatus.SXL)) | (2 << 32) | (2 << 34)
+        let xlMask: UInt64 = MStatus.UXL | MStatus.SXL
+        let xl64: UInt64 = 0xA_0000_0000   // UXL = SXL = 2 (64-bit)
+        nv = (nv & ~xlMask) | xl64
         s.pointee.mstatus = nv
         updateContext()
     }

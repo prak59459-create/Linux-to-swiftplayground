@@ -91,7 +91,7 @@ public final class MemoryDisk: BlockStorage {
         let o = Int(offset)
         if o >= data.count { memset(dst, 0, count); return true }
         let n = min(count, data.count - o)
-        data.withUnsafeBytes { memcpy(dst, $0.baseAddress! + o, n) }
+        _ = data.withUnsafeBytes { memcpy(dst, $0.baseAddress! + o, n) }
         if n < count { memset(dst + n, 0, count - n) }
         return true
     }
@@ -100,7 +100,7 @@ public final class MemoryDisk: BlockStorage {
         if readOnly { return false }
         let o = Int(offset)
         if o + count > data.count { data.append(contentsOf: [UInt8](repeating: 0, count: o + count - data.count)) }
-        data.withUnsafeMutableBytes { memcpy($0.baseAddress! + o, src, count) }
+        _ = data.withUnsafeMutableBytes { memcpy($0.baseAddress! + o, src, count) }
         return true
     }
 
@@ -119,8 +119,8 @@ public final class VirtioBlock: VirtioBackend {
     }
 
     public var deviceFeatures: UInt64 {
-        var f: UInt64 = (1 << 2) | (1 << 6) | (1 << 9)   // SEG_MAX, BLK_SIZE, FLUSH
-        if storage.readOnly { f |= 1 << 5 }               // RO
+        var f: UInt64 = 0x244   // SEG_MAX(2) | BLK_SIZE(6) | FLUSH(9)
+        if storage.readOnly { f |= 0x20 }                 // RO(5)
         return f
     }
 
@@ -157,7 +157,7 @@ public final class VirtioBlock: VirtioBackend {
     private func process(_ chain: VirtqChain, _ q: Virtqueue) -> Int {
         let hdr = q.read(chain, offset: 0, count: 16)
         guard hdr.count == 16, let statusSeg = chain.writable.last, statusSeg.len >= 1 else { return 0 }
-        let type = UInt32(hdr[0]) | (UInt32(hdr[1]) << 8) | (UInt32(hdr[2]) << 16) | (UInt32(hdr[3]) << 24)
+        let type = LE.u32(hdr, 0)
         var sector: UInt64 = 0
         for i in 0..<8 { sector |= UInt64(hdr[8 + i]) << (8 * UInt64(i)) }
         let statusAddr = statusSeg.addr + UInt64(statusSeg.len - 1)

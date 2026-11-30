@@ -622,7 +622,8 @@ public final class Machine {
         s.pointee.mideleg = IRQ.SSIP | IRQ.STIP | IRQ.SEIP
         s.pointee.medeleg = 0xB1FF
         s.pointee.mcounteren = 0xFFFF_FFFF
-        s.pointee.menvcfg = (1 << 63) | (1 << 7) | (1 << 6) | (1 << 4)
+        let envcfg: UInt64 = 0x8000_0000_0000_00D0   // STCE | CBZE | CBCFE | CBIE=01
+        s.pointee.menvcfg = envcfg
         s.pointee.mie = 0
         s.pointee.satp = 0
         s.pointee.mstatus = (s.pointee.mstatus & ~(MStatus.MPP | MStatus.SPP | MStatus.SIE | MStatus.MIE))

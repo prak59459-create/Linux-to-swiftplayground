@@ -62,8 +62,8 @@ public final class FATVolume {
         rootEntries = Int(bs[17]) | (Int(bs[18]) << 8)
         let ts16 = Int(bs[19]) | (Int(bs[20]) << 8)
         let fs16 = Int(bs[22]) | (Int(bs[23]) << 8)
-        let ts32 = Int(bs[32]) | (Int(bs[33]) << 8) | (Int(bs[34]) << 16) | (Int(bs[35]) << 24)
-        let fs32 = Int(bs[36]) | (Int(bs[37]) << 8) | (Int(bs[38]) << 16) | (Int(bs[39]) << 24)
+        let ts32 = Int(LE.u32(bs, 32))
+        let fs32 = Int(LE.u32(bs, 36))
         guard numFATs > 0, reservedSectors > 0 else { return nil }
         totalSectors = ts16 != 0 ? ts16 : ts32
         fatSize = fs16 != 0 ? fs16 : fs32
@@ -74,7 +74,7 @@ public final class FATVolume {
         guard dataSectors > 0 else { return nil }
         let clusters = dataSectors / spc
         if clusters < 4085 { fatType = 12 } else if clusters < 65525 { fatType = 16 } else { fatType = 32 }
-        rootCluster = fatType == 32 ? (UInt32(bs[44]) | UInt32(bs[45]) << 8 | UInt32(bs[46]) << 16 | UInt32(bs[47]) << 24) : 0
+        rootCluster = fatType == 32 ? LE.u32(bs, 44) : 0
         let labelOff = fatType == 32 ? 71 : 43
         label = String(decoding: bs[labelOff..<(labelOff + 11)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
     }
@@ -104,7 +104,7 @@ public final class FATVolume {
         default:
             let o = Int(c) * 4
             guard o + 3 < fat.count else { return nil }
-            n = (UInt32(fat[o]) | UInt32(fat[o + 1]) << 8 | UInt32(fat[o + 2]) << 16 | UInt32(fat[o + 3]) << 24) & 0x0FFF_FFFF
+            n = LE.u32(fat, o) & 0x0FFF_FFFF
             if n >= 0x0FFF_FFF8 { return nil }
         }
         if n < 2 { return nil }
@@ -173,8 +173,10 @@ public final class FATVolume {
                 name = (lowerBase ? base.lowercased() : base) + (ext.isEmpty ? "" : "." + (lowerExt ? ext.lowercased() : ext))
             }
             lfn.removeAll()
-            let cl = UInt32(e[26]) | (UInt32(e[27]) << 8) | (UInt32(e[20]) << 16) | (UInt32(e[21]) << 24)
-            let size = UInt32(e[28]) | UInt32(e[29]) << 8 | UInt32(e[30]) << 16 | UInt32(e[31]) << 24
+            let clLo: UInt32 = UInt32(LE.u16(e, 26))
+            let clHi: UInt32 = UInt32(LE.u16(e, 20))
+            let cl: UInt32 = clLo | (clHi << 16)
+            let size = LE.u32(e, 28)
             let time = UInt16(e[22]) | (UInt16(e[23]) << 8)
             let date = UInt16(e[24]) | (UInt16(e[25]) << 8)
             entries.append(Entry(name: name, isDir: (attr & 0x10) != 0, cluster: cl, size: size, attr: attr, date: date, time: time))
@@ -184,7 +186,9 @@ public final class FATVolume {
 
     /// Look up a path (backslash or slash separated, case-insensitive).
     public func lookup(_ path: String) -> Entry? {
-        let comps = path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).map(String.init).filter { $0 != "." && !$0.isEmpty }
+        let parts: [Substring] = path.split { (ch: Character) -> Bool in ch == "\\" || ch == "/" }
+        var comps = [String]()
+        for part in parts where !part.isEmpty && part != "." { comps.append(String(part)) }
         var cur = Entry(name: "\\", isDir: true, cluster: 0, size: 0, attr: 0x10, date: 0, time: 0)
         var stack = [Entry]()
         for c in comps {

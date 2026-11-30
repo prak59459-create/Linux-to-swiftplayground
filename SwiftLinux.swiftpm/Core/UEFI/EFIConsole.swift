@@ -106,7 +106,8 @@ public final class EFIConsole {
     // MARK: - Output
 
     func emit(_ s: String) {
-        fw.machine?.consoleWrite(Array(s.utf8))
+        let bytes: [UInt8] = Array(s.utf8)
+        fw.machine?.consoleWrite(bytes)
     }
 
     func syncMode() {
@@ -385,7 +386,7 @@ public final class EFIGraphicsOutput {
             guard dx + w <= width, dy + hgt <= height else { fw.ret(h, EFIStatus.invalidParameter); return }
             for y in 0..<hgt {
                 let bytes = fw.readBytes(buf + UInt64((sy + y) * delta + sx * 4), w * 4)
-                bytes.withUnsafeBytes { memcpy(fb + (dy + y) * pitch + dx * 4, $0.baseAddress!, w * 4) }
+                _ = bytes.withUnsafeBytes { memcpy(fb + (dy + y) * pitch + dx * 4, $0.baseAddress!, w * 4) }
             }
         case 3: // VideoToVideo
             guard sx + w <= width, sy + hgt <= height, dx + w <= width, dy + hgt <= height else {

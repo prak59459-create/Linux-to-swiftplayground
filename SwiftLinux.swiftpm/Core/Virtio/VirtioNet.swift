@@ -17,7 +17,7 @@ public final class VirtioNet: VirtioBackend {
     }
 
     // MAC, STATUS, MTU
-    public var deviceFeatures: UInt64 { return (1 << 5) | (1 << 16) | (1 << 3) }
+    public var deviceFeatures: UInt64 { return 0x10028 }   // MAC(5) | STATUS(16) | MTU(3)
     public var queueMaxSizes: [Int] { return [256, 256] }
 
     public func configRead(_ offset: Int, _ size: Int) -> UInt64 {

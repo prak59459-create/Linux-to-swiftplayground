@@ -172,7 +172,8 @@ extension UEFIFirmware {
                 p.isESP = EFIGUID(bytes: typeGUID) == .espPartition
                 p.devicePath = disk.devicePath + DevicePath.hardDrive(partition: number, start: first, size: last - first + 1,
                                                                        signature: p.partitionGUID, gpt: true)
-                let nameUnits = stride(from: 56, to: 128, by: 2).map { UInt16(e[$0]) | (UInt16(e[$0 + 1]) << 8) }
+                var nameUnits = [UInt16]()
+                for off in stride(from: 56, to: 128, by: 2) { nameUnits.append(LE.u16(e, off)) }
                 let z = nameUnits.firstIndex(of: 0) ?? nameUnits.count
                 p.label = String(decoding: nameUnits[..<z], as: UTF16.self)
                 parts.append(p)

@@ -69,9 +69,11 @@ public final class Hart {
         s.pointee.pc = pc
         s.pointee.priv = Priv.M
         // RV64 with A C D F I M S U
-        let ext: UInt64 = (1 &<< 0) | (1 &<< 2) | (1 &<< 3) | (1 &<< 5) | (1 &<< 8) | (1 &<< 12) | (1 &<< 18) | (1 &<< 20)
-        s.pointee.misa = (2 &<< 62) | ext
-        s.pointee.mstatus = (2 &<< 32) | (2 &<< 34)   // UXL = SXL = 64
+        let ext: UInt64 = 0x14_112D   // bits A(0) C(2) D(3) F(5) I(8) M(12) S(18) U(20)
+        let mxl64: UInt64 = 0x8000_0000_0000_0000   // MXL = 2 (64-bit)
+        s.pointee.misa = mxl64 | ext
+        let xl64: UInt64 = 0xA_0000_0000   // UXL = SXL = 2 (64-bit)
+        s.pointee.mstatus = xl64
         s.pointee.stimecmp = UInt64.max
         s.pointee.sbiTimecmp = UInt64.max
         pmpcfg = [UInt64](repeating: 0, count: 16)

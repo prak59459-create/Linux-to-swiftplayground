@@ -9,22 +9,32 @@ import Foundation
 }
 
 @_transparent func immI(_ inst: UInt32) -> UInt64 {
-    return UInt64(bitPattern: Int64(Int32(bitPattern: inst) &>> 20))
+    let v: Int32 = Int32(bitPattern: inst) &>> 20
+    return UInt64(bitPattern: Int64(v))
 }
 
 @_transparent func immS(_ inst: UInt32) -> UInt64 {
-    return UInt64(bitPattern: Int64((Int32(bitPattern: inst & 0xFE00_0000) &>> 20) | Int32(bitPattern: (inst &>> 7) & 0x1F)))
+    let hi: Int32 = Int32(bitPattern: inst & 0xFE00_0000) &>> 20
+    let lo: UInt32 = (inst &>> 7) & 0x1F
+    let v: Int32 = hi | Int32(bitPattern: lo)
+    return UInt64(bitPattern: Int64(v))
 }
 
 @_transparent func immB(_ inst: UInt32) -> UInt64 {
-    let v = (Int32(bitPattern: inst & 0x8000_0000) &>> 19)
-        | Int32(bitPattern: ((inst & 0x80) &<< 4) | ((inst &>> 20) & 0x7E0) | ((inst &>> 7) & 0x1E))
+    let hi: Int32 = Int32(bitPattern: inst & 0x8000_0000) &>> 19
+    var lo: UInt32 = (inst & 0x80) &<< 4
+    lo |= (inst &>> 20) & 0x7E0
+    lo |= (inst &>> 7) & 0x1E
+    let v: Int32 = hi | Int32(bitPattern: lo)
     return UInt64(bitPattern: Int64(v))
 }
 
 @_transparent func immJ(_ inst: UInt32) -> UInt64 {
-    let v = (Int32(bitPattern: inst & 0x8000_0000) &>> 11)
-        | Int32(bitPattern: (inst & 0xFF000) | ((inst &>> 9) & 0x800) | ((inst &>> 20) & 0x7FE))
+    let hi: Int32 = Int32(bitPattern: inst & 0x8000_0000) &>> 11
+    var lo: UInt32 = inst & 0xFF000
+    lo |= (inst &>> 9) & 0x800
+    lo |= (inst &>> 20) & 0x7FE
+    let v: Int32 = hi | Int32(bitPattern: lo)
     return UInt64(bitPattern: Int64(v))
 }
 
