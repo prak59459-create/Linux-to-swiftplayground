@@ -5,7 +5,7 @@ if [ ! -e /dev/fb0 ]; then
   echo "No framebuffer found. Enable the display in the VM settings first." >&2
   exit 1
 fi
-apk add xorg-server xf86-video-fbdev xf86-input-libinput xinit xterm twm font-dejavu setxkbmap
+apk add xorg-server xf86-video-fbdev xf86-input-libinput xinit xterm twm xsetroot font-dejavu setxkbmap
 mkdir -p /etc/X11/xorg.conf.d
 cat > /etc/X11/xorg.conf.d/10-swiftvm.conf <<'XEOF'
 Section "Device"

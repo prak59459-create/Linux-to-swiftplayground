@@ -19,6 +19,12 @@ GUI デスクトップを動かしたりできます。
           ↓ 起動するもの: Linux 6.18 + Alpine Linux（同梱）, Debian, Ubuntu …
 ```
 
+## スクリーンショット（エミュレータの画面出力）
+
+| 同梱 Alpine（フレームバッファ） | X11 デスクトップ（`setup-desktop`） | Debian 13 インストーラ（自作UEFI→GRUB） |
+|---|---|---|
+| ![Alpine](docs/alpine-framebuffer.png) | ![X11](docs/x11-desktop.png) | ![Debian](docs/debian-installer.png) |
+
 ## できること
 
 - **本物の Linux** が動きます（同梱: Linux 6.18 LTS + Alpine Linux 3.24）。`apk add` で何でも追加できます。
