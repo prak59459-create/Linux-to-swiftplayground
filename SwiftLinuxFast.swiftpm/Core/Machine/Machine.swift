@@ -35,7 +35,7 @@ public enum BootMode {
     /// Built-in UEFI firmware (boots EFI applications from disks).
     case uefi
     /// A raw M-mode firmware image (e.g. OpenSBI) loaded at the start of RAM.
-    case firmware(path: String, payload: String?, cmdline: String)
+    case firmware(path: String, payload: String?, initrd: String?, cmdline: String)
 }
 
 public struct DiskConfig {
@@ -358,8 +358,9 @@ public final class Machine {
         case .uefi:
             guard let fw = firmware else { throw MachineError.noFirmware }
             try fw.boot(machine: self)
-        case .firmware(let path, let payload, let cmdline):
-            try LinuxLoader.bootFirmware(machine: self, firmwarePath: path, payloadPath: payload, cmdline: cmdline)
+        case .firmware(let path, let payload, let initrd, let cmdline):
+            try LinuxLoader.bootFirmware(machine: self, firmwarePath: path, payloadPath: payload,
+                                         initrdPath: initrd, cmdline: cmdline)
         }
     }
 

@@ -95,6 +95,7 @@ final class VMSession: ObservableObject {
             guard let fw = config.firmwareFile else { throw SessionError.message("ファームウェアファイルが設定されていません") }
             mc.boot = .firmware(path: folder.appendingPathComponent(fw).path,
                                 payload: config.kernelFile.map { folder.appendingPathComponent($0).path },
+                                initrd: config.initrdFile.map { folder.appendingPathComponent($0).path },
                                 cmdline: config.cmdline)
         }
         let m = try Machine(config: mc)

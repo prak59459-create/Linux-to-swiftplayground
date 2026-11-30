@@ -75,16 +75,27 @@ public enum LinuxLoader {
     }
 
     /// Boot an M-mode firmware (e.g. OpenSBI fw_jump) with an optional S-mode payload at +2 MiB.
-    public static func bootFirmware(machine m: Machine, firmwarePath: String, payloadPath: String?, cmdline: String) throws {
+    public static func bootFirmware(machine m: Machine, firmwarePath: String, payloadPath: String?,
+                                    initrdPath: String? = nil, cmdline: String) throws {
         let fw = try loadFileRaw(firmwarePath)
         m.bus.writeData(MemMap.ramBase, fw)
+        var payloadEnd = MemMap.ramBase + 0x20_0000
         if let p = payloadPath {
             let payload = try loadFile(p)
             m.bus.writeData(MemMap.ramBase + 0x20_0000, payload)
+            payloadEnd += max(UInt64(payload.count), parseHeader(payload).imageSize)
         }
         let ramEnd = MemMap.ramBase + m.ramSize
         let dtbAddr = (ramEnd - 0x10_0000) & ~UInt64(0xFFFF)
-        let dtb = DeviceTree.build(m.makeDeviceTree(cmdline: cmdline))
+        var initrdRange: (UInt64, UInt64)? = nil
+        if let ip = initrdPath {
+            let initrd = try loadFileRaw(ip)
+            let start = (dtbAddr - UInt64(initrd.count) - 0x1000) & ~UInt64(0xFFF)
+            guard start > payloadEnd else { throw MachineError.badImage("initrd does not fit in RAM") }
+            m.bus.writeData(start, initrd)
+            initrdRange = (start, start + UInt64(initrd.count))
+        }
+        let dtb = DeviceTree.build(m.makeDeviceTree(cmdline: cmdline, initrd: initrdRange))
         m.bus.writeData(dtbAddr, dtb)
         let s = m.hart.s
         m.hart.hleSBI = false

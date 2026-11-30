@@ -124,9 +124,7 @@ struct VMSettingsView: View {
                     fileRow("ファームウェア", latest.firmwareFile, kind: .firmware)
                 }
                 fileRow(vm.boot == .firmware ? "ペイロード (任意)" : "カーネル (Image)", latest.kernelFile, kind: .kernel)
-                if vm.boot == .linux {
-                    fileRow("initrd (任意)", latest.initrdFile, kind: .initrd)
-                }
+                fileRow("initrd (任意)", latest.initrdFile, kind: .initrd)
                 TextField("カーネルコマンドライン", text: $vm.cmdline)
                     .font(.system(.body, design: .monospaced))
                     .autocorrectionDisabled(true)

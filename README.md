@@ -116,7 +116,8 @@ resize-rootfs                  # 仮想ディスクを大きくしたあとに�
 - **ボード** (`Core/Machine`): QEMU の `virt` マシンと互換のメモリマップ（DRAM 0x8000_0000、
   UART 0x1000_0000、PLIC 0x0C00_0000、CLINT 0x0200_0000 …）。デバイスツリーは Swift で生成します。
 - **SBI** (`Core/Firmware/SBI.swift`): BASE/TIME/IPI/RFENCE/HSM/SRST/DBCN を Swift で実装し、
-  OpenSBI なしで S モードのカーネルを起動します（M モードも実装済みなので OpenSBI 等の実ファームウェアも起動可能）。
+  OpenSBI なしで S モードのカーネルを起動します。M モードも実装済みで、起動方式「カスタムファームウェア」では
+  本物の OpenSBI (fw_jump) → Linux の起動も確認済みです（ペイロード=カーネル、initrd も指定可）。
 - **UEFI** (`Core/UEFI`): サービステーブルやプロトコル構造体はゲストメモリ上に本物と同じ形で置き、
   関数ポインタだけを RAM 外の「ゲート」領域に向けています。ゲストがゲートへジャンプすると
   エミュレータが Swift の実装を呼び出し、`ra` へ戻ります。PE/COFF ローダ、FAT、GPT/MBR、El Torito、

@@ -102,10 +102,10 @@ while i < args.count {
 }
 if uefi {
     config.boot = .uefi
-} else if let k = kernel {
+} else if let k = kernel, firmware == nil {
     config.boot = .linux(kernel: k, initrd: initrd, cmdline: cmdline)
 } else if let fw = firmware {
-    config.boot = .firmware(path: fw, payload: nil, cmdline: cmdline)
+    config.boot = .firmware(path: fw, payload: kernel, initrd: initrd, cmdline: cmdline)
 } else {
     config.boot = .uefi
 }

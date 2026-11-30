@@ -13,7 +13,8 @@ let package = Package(
         .target(
             name: "AppModel",
             dependencies: ["VMCore"],
-            path: "SwiftLinux.swiftpm/App/Model"
+            path: "SwiftLinux.swiftpm/App/Model",
+            swiftSettings: [.unsafeFlags(["-enable-testing"])]
         ),
         .executableTarget(
             name: "rvemu",
