@@ -83,6 +83,14 @@ public final class GoldfishRTC: MMIODevice {
 
     private var pendingLow: UInt32 = 0
 
+    /// Set the wall clock (nanoseconds since the epoch).
+    public func setTime(ns: UInt64) {
+        var tv = timeval()
+        gettimeofday(&tv, nil)
+        let host = Int64(tv.tv_sec) * 1_000_000_000 + Int64(tv.tv_usec) * 1000
+        offsetNs = Int64(bitPattern: ns) &- host
+    }
+
     public func mmioWrite(_ offset: UInt64, _ size: Int, _ value: UInt64) {
         switch offset {
         case 0x00:

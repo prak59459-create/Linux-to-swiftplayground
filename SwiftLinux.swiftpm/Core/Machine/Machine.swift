@@ -100,6 +100,7 @@ public final class Machine {
     private var rebootRequested = false
     private var powerOffRequested = false
     private var consoleBuffer = [UInt8]()
+    private var idleRequestMs: Int32 = -1
     private var lastConsoleFlush: UInt64 = 0
     private let bootNs: UInt64
     public private(set) var instructionsExecuted: UInt64 = 0
@@ -192,6 +193,8 @@ public final class Machine {
         attachVirtio(VirtioRNG(), slot: 8)
         if config.network {
             let n = NATStack()
+            n.post = { [unowned self] block in self.post(block) }
+            n.onLog = { [unowned self] s in self.log("net: " + s) }
             for pf in config.portForwards { n.addPortForward(hostPort: pf.host, guestPort: pf.guest) }
             let v = VirtioNet(nat: n)
             nat = n
@@ -249,6 +252,22 @@ public final class Machine {
             self.feedUART()
         }
     }
+
+    /// Firmware: take all pending console input (from the host queue and the UART FIFO).
+    public func takeConsoleInput() -> [UInt8] {
+        var out = uart.drainInput()
+        out += consoleInput
+        consoleInput.removeAll()
+        return out
+    }
+
+    /// Ask the run loop to sleep up to `ms` milliseconds (woken early by input).
+    public func requestIdle(ms: Int32) {
+        idleRequestMs = ms
+        hart.s.pointee.breakBatch = true
+    }
+
+    public func flushConsoleNow() { flushConsole() }
 
     private func feedUART() {
         if consoleInput.isEmpty || !uart.canAcceptInput { return }
@@ -404,6 +423,12 @@ public final class Machine {
 
             let n = hart.execute(16384)
             instructionsExecuted &+= UInt64(n)
+            if idleRequestMs >= 0 {
+                let ms = idleRequestMs
+                idleRequestMs = -1
+                flushConsole()
+                waiter.wait(timeoutMs: ms, extra: nil)
+            }
             mipsWindowCount &+= UInt64(n)
             updateTimers()
             hart.checkInterrupts()

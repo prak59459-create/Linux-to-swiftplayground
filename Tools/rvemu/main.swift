@@ -38,15 +38,21 @@ while i < args.count {
     }
     i += 1
 }
-if let k = kernel {
+if uefi {
+    config.boot = .uefi
+} else if let k = kernel {
     config.boot = .linux(kernel: k, initrd: initrd, cmdline: cmdline)
 } else if let fw = firmware {
     config.boot = .firmware(path: fw, payload: nil, cmdline: cmdline)
 } else {
     config.boot = .uefi
 }
-_ = uefi
 let machine = try Machine(config: config)
+if uefi {
+    let fw = UEFIFirmware(nvramPath: config.nvramPath)
+    if let k = kernel { fw.directKernel = (k, initrd, cmdline) }
+    machine.firmware = fw
+}
 machine.onConsoleOutput = { bytes in
     bytes.withUnsafeBytes { _ = fwrite($0.baseAddress!, 1, bytes.count, stdout) }
 }

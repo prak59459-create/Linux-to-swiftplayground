@@ -45,6 +45,16 @@ public final class UART16550: MMIODevice {
         updateIRQ()
     }
 
+    /// Remove and return all buffered input (used by firmware console).
+    public func drainInput() -> [UInt8] {
+        if rxCount == 0 { return [] }
+        let out = Array(rxFifo[rxHead...])
+        rxFifo.removeAll(keepingCapacity: true)
+        rxHead = 0
+        updateIRQ()
+        return out
+    }
+
     /// Whether the receive buffer can accept more host input without growing large.
     public var canAcceptInput: Bool { return rxCount < 256 }
 
