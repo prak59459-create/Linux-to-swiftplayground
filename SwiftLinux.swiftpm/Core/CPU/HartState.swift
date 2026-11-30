@@ -126,7 +126,8 @@ public struct HartState {
     public var breakBatch: Bool = false
 
     // Fetch page cache
-    public var fetchPage: UInt64 = UInt64.max
+    /// Virtual address of the cached fetch page (UInt64.max = none).
+    public var fetchBase: UInt64 = UInt64.max
     public var fetchHost: UnsafeMutableRawPointer? = nil
 
     // Active TLB sets for the current translation context

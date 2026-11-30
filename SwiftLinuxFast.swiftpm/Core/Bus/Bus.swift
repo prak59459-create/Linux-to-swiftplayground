@@ -1,0 +1,241 @@
+// Bus.swift
+// Physical address space: RAM regions with host backing + MMIO devices.
+
+import Foundation
+
+/// A memory-mapped I/O device.
+public protocol MMIODevice: AnyObject {
+    /// Read `size` bytes (1, 2, 4 or 8) at `offset` from the device base.
+    func mmioRead(_ offset: UInt64, _ size: Int) -> UInt64
+    /// Write `size` bytes at `offset`.
+    func mmioWrite(_ offset: UInt64, _ size: Int, _ value: UInt64)
+}
+
+/// Host-backed memory region (RAM, VRAM, ROM).
+public final class MemoryRegion {
+    public let base: UInt64
+    public let size: UInt64
+    public let host: UnsafeMutableRawPointer
+    public let readOnly: Bool
+    private let ownsMemory: Bool
+    private let mapped: Bool
+
+    /// Allocate zero-filled memory lazily (pages are committed on first touch).
+    public init(base: UInt64, size: UInt64, readOnly: Bool = false) {
+        self.base = base
+        self.size = size
+        self.readOnly = readOnly
+        let len = Int(size)
+        #if os(Linux) || canImport(Darwin)
+        let p = mmap(nil, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if let p = p, p != MAP_FAILED {
+            self.host = p
+            self.mapped = true
+        } else {
+            self.host = UnsafeMutableRawPointer.allocate(byteCount: len, alignment: 4096)
+            memset(self.host, 0, len)
+            self.mapped = false
+        }
+        #else
+        self.host = UnsafeMutableRawPointer.allocate(byteCount: len, alignment: 4096)
+        memset(self.host, 0, len)
+        self.mapped = false
+        #endif
+        self.ownsMemory = true
+    }
+
+    deinit {
+        if ownsMemory {
+            if mapped { munmap(host, Int(size)) } else { host.deallocate() }
+        }
+    }
+
+    @inline(__always) public func contains(_ pa: UInt64) -> Bool {
+        return pa &- base < size
+    }
+
+    /// Zero the whole region (used on reset).
+    public func clear() {
+        if mapped {
+            // Give pages back to the OS where possible.
+            #if os(Linux)
+            _ = madvise(host, Int(size), 4 /* MADV_DONTNEED */)
+            #else
+            memset(host, 0, Int(size))
+            #endif
+        } else {
+            memset(host, 0, Int(size))
+        }
+    }
+}
+
+struct MMIOMapping {
+    let base: UInt64
+    let size: UInt64
+    let device: MMIODevice
+}
+
+/// The system bus.
+public final class Bus {
+    public private(set) var regions: [MemoryRegion] = []
+    private var mmio: [MMIOMapping] = []
+    /// Main RAM (the first region added with isRAM == true).
+    public private(set) var ram: MemoryRegion!
+
+    /// Physical range whose instruction fetches are intercepted by firmware (HLE gates).
+    public var gateBase: UInt64 = 0
+    public var gateSize: UInt64 = 0
+
+    /// Called when a MMIO access touches an unmapped address (for debugging).
+    public var onUnmapped: ((UInt64, Bool) -> Void)?
+
+    public init() {}
+
+    public func addRAM(_ region: MemoryRegion) {
+        if ram == nil { ram = region }
+        regions.append(region)
+    }
+
+    public func addRegion(_ region: MemoryRegion) {
+        regions.append(region)
+    }
+
+    public func map(_ device: MMIODevice, base: UInt64, size: UInt64) {
+        mmio.append(MMIOMapping(base: base, size: size, device: device))
+        mmio.sort { $0.base < $1.base }
+    }
+
+    /// Host pointer for a physical address if it lies in a RAM-like region.
+    @inline(__always)
+    public func hostPointer(_ pa: UInt64) -> UnsafeMutableRawPointer? {
+        if let r = ram, pa &- r.base < r.size {
+            return r.host + Int(truncatingIfNeeded: pa &- r.base)
+        }
+        for r in regions where pa &- r.base < r.size {
+            return r.host + Int(truncatingIfNeeded: pa &- r.base)
+        }
+        return nil
+    }
+
+    /// Host pointer of the region containing a whole range.
+    public func hostPointer(_ pa: UInt64, length: UInt64) -> UnsafeMutableRawPointer? {
+        for r in regions where pa >= r.base && pa &+ length <= r.base &+ r.size && pa &+ length >= pa {
+            return r.host + Int(truncatingIfNeeded: pa &- r.base)
+        }
+        return nil
+    }
+
+    /// Whether writes to this page are allowed through the TLB.
+    public func isWritableRAM(_ pa: UInt64) -> Bool {
+        for r in regions where pa &- r.base < r.size { return !r.readOnly }
+        return false
+    }
+
+    @inline(__always)
+    public func isGate(_ pa: UInt64) -> Bool {
+        return pa &- gateBase < gateSize
+    }
+
+    func findMMIO(_ pa: UInt64) -> MMIOMapping? {
+        for m in mmio where pa &- m.base < m.size { return m }
+        return nil
+    }
+
+    /// Physical read. Returns nil on access fault.
+    public func read(_ pa: UInt64, _ size: Int) -> UInt64? {
+        if let p = hostPointer(pa) {
+            switch size {
+            case 1: return UInt64(p.load(as: UInt8.self))
+            case 2: return UInt64(p.loadUnaligned(as: UInt16.self))
+            case 4: return UInt64(p.loadUnaligned(as: UInt32.self))
+            default: return p.loadUnaligned(as: UInt64.self)
+            }
+        }
+        if let m = findMMIO(pa) {
+            return m.device.mmioRead(pa &- m.base, size)
+        }
+        onUnmapped?(pa, false)
+        return nil
+    }
+
+    /// Physical write. Returns false on access fault.
+    public func write(_ pa: UInt64, _ size: Int, _ value: UInt64) -> Bool {
+        for r in regions where pa &- r.base < r.size {
+            if r.readOnly { return false }
+            let p = r.host + Int(truncatingIfNeeded: pa &- r.base)
+            switch size {
+            case 1: p.storeBytes(of: UInt8(truncatingIfNeeded: value), as: UInt8.self)
+            case 2: p.storeBytes(of: UInt16(truncatingIfNeeded: value), as: UInt16.self)
+            case 4: p.storeBytes(of: UInt32(truncatingIfNeeded: value), as: UInt32.self)
+            default: p.storeBytes(of: value, as: UInt64.self)
+            }
+            return true
+        }
+        if let m = findMMIO(pa) {
+            m.device.mmioWrite(pa &- m.base, size, value)
+            return true
+        }
+        onUnmapped?(pa, true)
+        return false
+    }
+
+    // MARK: - Bulk helpers used by firmware and DMA-capable devices
+
+    /// Copy bytes out of guest physical memory. Returns false if not RAM.
+    @discardableResult
+    public func readBytes(_ pa: UInt64, _ dst: UnsafeMutableRawPointer, _ count: Int) -> Bool {
+        if count == 0 { return true }
+        guard let p = hostPointer(pa, length: UInt64(count)) else {
+            // Fallback byte by byte (crosses regions or MMIO)
+            for i in 0..<count {
+                guard let b = read(pa &+ UInt64(i), 1) else { return false }
+                dst.storeBytes(of: UInt8(truncatingIfNeeded: b), toByteOffset: i, as: UInt8.self)
+            }
+            return true
+        }
+        memcpy(dst, p, count)
+        return true
+    }
+
+    @discardableResult
+    public func writeBytes(_ pa: UInt64, _ src: UnsafeRawPointer, _ count: Int) -> Bool {
+        if count == 0 { return true }
+        guard let p = hostPointer(pa, length: UInt64(count)) else {
+            for i in 0..<count {
+                let b = src.load(fromByteOffset: i, as: UInt8.self)
+                if !write(pa &+ UInt64(i), 1, UInt64(b)) { return false }
+            }
+            return true
+        }
+        memcpy(p, src, count)
+        return true
+    }
+
+    public func readData(_ pa: UInt64, _ count: Int) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: count)
+        let ok = out.withUnsafeMutableBytes { readBytes(pa, $0.baseAddress!, count) }
+        return ok ? out : nil
+    }
+
+    @discardableResult
+    public func writeData(_ pa: UInt64, _ data: [UInt8]) -> Bool {
+        return data.withUnsafeBytes { writeBytes(pa, $0.baseAddress!, data.count) }
+    }
+
+    public func read8(_ pa: UInt64) -> UInt8 { return UInt8(truncatingIfNeeded: read(pa, 1) ?? 0) }
+    public func read16(_ pa: UInt64) -> UInt16 { return UInt16(truncatingIfNeeded: read(pa, 2) ?? 0) }
+    public func read32(_ pa: UInt64) -> UInt32 { return UInt32(truncatingIfNeeded: read(pa, 4) ?? 0) }
+    public func read64(_ pa: UInt64) -> UInt64 { return read(pa, 8) ?? 0 }
+    public func write8(_ pa: UInt64, _ v: UInt8) { _ = write(pa, 1, UInt64(v)) }
+    public func write16(_ pa: UInt64, _ v: UInt16) { _ = write(pa, 2, UInt64(v)) }
+    public func write32(_ pa: UInt64, _ v: UInt32) { _ = write(pa, 4, UInt64(v)) }
+    public func write64(_ pa: UInt64, _ v: UInt64) { _ = write(pa, 8, v) }
+
+    public func fill(_ pa: UInt64, _ value: UInt8, _ count: Int) {
+        if let p = hostPointer(pa, length: UInt64(count)) {
+            memset(p, Int32(value), count)
+        } else {
+            for i in 0..<count { write8(pa &+ UInt64(i), value) }
+        }
+    }
+}

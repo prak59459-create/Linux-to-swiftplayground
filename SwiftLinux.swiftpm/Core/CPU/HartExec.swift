@@ -9,22 +9,22 @@ import Foundation
 }
 
 @_transparent func immI(_ inst: UInt32) -> UInt64 {
-    return UInt64(bitPattern: Int64(Int32(bitPattern: inst) >> 20))
+    return UInt64(bitPattern: Int64(Int32(bitPattern: inst) &>> 20))
 }
 
 @_transparent func immS(_ inst: UInt32) -> UInt64 {
-    return UInt64(bitPattern: Int64((Int32(bitPattern: inst & 0xFE00_0000) >> 20) | Int32(bitPattern: (inst >> 7) & 0x1F)))
+    return UInt64(bitPattern: Int64((Int32(bitPattern: inst & 0xFE00_0000) &>> 20) | Int32(bitPattern: (inst &>> 7) & 0x1F)))
 }
 
 @_transparent func immB(_ inst: UInt32) -> UInt64 {
-    let v = (Int32(bitPattern: inst & 0x8000_0000) >> 19)
-        | Int32(bitPattern: ((inst & 0x80) << 4) | ((inst >> 20) & 0x7E0) | ((inst >> 7) & 0x1E))
+    let v = (Int32(bitPattern: inst & 0x8000_0000) &>> 19)
+        | Int32(bitPattern: ((inst & 0x80) &<< 4) | ((inst &>> 20) & 0x7E0) | ((inst &>> 7) & 0x1E))
     return UInt64(bitPattern: Int64(v))
 }
 
 @_transparent func immJ(_ inst: UInt32) -> UInt64 {
-    let v = (Int32(bitPattern: inst & 0x8000_0000) >> 11)
-        | Int32(bitPattern: (inst & 0xFF000) | ((inst >> 9) & 0x800) | ((inst >> 20) & 0x7FE))
+    let v = (Int32(bitPattern: inst & 0x8000_0000) &>> 11)
+        | Int32(bitPattern: (inst & 0xFF000) | ((inst &>> 9) & 0x800) | ((inst &>> 20) & 0x7FE))
     return UInt64(bitPattern: Int64(v))
 }
 
@@ -50,11 +50,12 @@ extension Hart {
             x[0] = 0
             let pc = s.pointee.pc
             var inst: UInt32
-            if (pc >> 12) == s.pointee.fetchPage && (pc & 0xFFF) <= 0xFFC {
-                let p = s.pointee.fetchHost! + Int(truncatingIfNeeded: pc & 0xFFF)
+            let foff = pc &- s.pointee.fetchBase
+            if foff <= 0xFFC {
+                let p = s.pointee.fetchHost! + Int(truncatingIfNeeded: foff)
                 inst = UInt32(p.assumingMemoryBound(to: UInt16.self).pointee)
                 if (inst & 3) == 3 {
-                    inst |= UInt32((p + 2).assumingMemoryBound(to: UInt16.self).pointee) << 16
+                    inst |= UInt32((p + 2).assumingMemoryBound(to: UInt16.self).pointee) &<< 16
                 }
             } else {
                 guard let i = fetchSlow() else { continue }
@@ -67,35 +68,58 @@ extension Hart {
                 ilen = 2
                 if inst == 0 { illegal(raw); continue }
             }
-            let rd = Int(truncatingIfNeeded: (inst >> 7) & 31)
-            let rs1 = Int(truncatingIfNeeded: (inst >> 15) & 31)
-            let rs2 = Int(truncatingIfNeeded: (inst >> 20) & 31)
-            let f3 = (inst >> 12) & 7
+            let rd = Int(truncatingIfNeeded: (inst &>> 7) & 31)
+            let rs1 = Int(truncatingIfNeeded: (inst &>> 15) & 31)
+            let rs2 = Int(truncatingIfNeeded: (inst &>> 20) & 31)
+            let f3 = (inst &>> 12) & 7
 
             switch inst & 0x7F {
             case 0x03: // LOAD
                 let addr = x[rs1] &+ immI(inst)
+                let vpn = addr &>> 12
+                let e = s.pointee.rTLB! + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn {
+                    let hp = e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)
+                    switch f3 {
+                    case 3:
+                        if (addr & 7) == 0 { x[rd] = hp.assumingMemoryBound(to: UInt64.self).pointee; s.pointee.pc = pc &+ ilen; continue }
+                    case 2:
+                        if (addr & 3) == 0 { x[rd] = sext32(UInt64(hp.assumingMemoryBound(to: UInt32.self).pointee)); s.pointee.pc = pc &+ ilen; continue }
+                    case 6:
+                        if (addr & 3) == 0 { x[rd] = UInt64(hp.assumingMemoryBound(to: UInt32.self).pointee); s.pointee.pc = pc &+ ilen; continue }
+                    case 4:
+                        x[rd] = UInt64(hp.load(as: UInt8.self)); s.pointee.pc = pc &+ ilen; continue
+                    case 0:
+                        x[rd] = UInt64(bitPattern: Int64(hp.load(as: Int8.self))); s.pointee.pc = pc &+ ilen; continue
+                    case 1:
+                        if (addr & 1) == 0 { x[rd] = UInt64(bitPattern: Int64(hp.assumingMemoryBound(to: Int16.self).pointee)); s.pointee.pc = pc &+ ilen; continue }
+                    case 5:
+                        if (addr & 1) == 0 { x[rd] = UInt64(hp.assumingMemoryBound(to: UInt16.self).pointee); s.pointee.pc = pc &+ ilen; continue }
+                    default:
+                        break
+                    }
+                }
                 switch f3 {
                 case 0:
-                    guard let v = load8(addr) else { continue }
+                    guard let v = loadSlow(addr, 1) else { continue }
                     x[rd] = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: v)))
                 case 1:
-                    guard let v = load16(addr) else { continue }
+                    guard let v = loadSlow(addr, 2) else { continue }
                     x[rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: v)))
                 case 2:
-                    guard let v = load32(addr) else { continue }
+                    guard let v = loadSlow(addr, 4) else { continue }
                     x[rd] = sext32(v)
                 case 3:
-                    guard let v = load64(addr) else { continue }
+                    guard let v = loadSlow(addr, 8) else { continue }
                     x[rd] = v
                 case 4:
-                    guard let v = load8(addr) else { continue }
+                    guard let v = loadSlow(addr, 1) else { continue }
                     x[rd] = v
                 case 5:
-                    guard let v = load16(addr) else { continue }
+                    guard let v = loadSlow(addr, 2) else { continue }
                     x[rd] = v
                 case 6:
-                    guard let v = load32(addr) else { continue }
+                    guard let v = loadSlow(addr, 4) else { continue }
                     x[rd] = v
                 default:
                     illegal(raw); continue
@@ -113,15 +137,15 @@ extension Hart {
                 case 6: x[rd] = a | imm
                 case 7: x[rd] = a & imm
                 case 1:
-                    let f6 = inst >> 26
-                    let sh = UInt64((inst >> 20) & 63)
+                    let f6 = inst &>> 26
+                    let sh = UInt64((inst &>> 20) & 63)
                     switch f6 {
                     case 0x00: x[rd] = a &<< sh
                     case 0x0A: x[rd] = a | (1 &<< sh)          // BSETI
                     case 0x12: x[rd] = a & ~(1 &<< sh)         // BCLRI
                     case 0x1A: x[rd] = a ^ (1 &<< sh)          // BINVI
                     case 0x18:
-                        switch (inst >> 20) & 0xFFF {
+                        switch (inst &>> 20) & 0xFFF {
                         case 0x600: x[rd] = UInt64(a.leadingZeroBitCount)
                         case 0x601: x[rd] = UInt64(a.trailingZeroBitCount)
                         case 0x602: x[rd] = UInt64(a.nonzeroBitCount)
@@ -132,15 +156,15 @@ extension Hart {
                     default: illegal(raw); continue
                     }
                 default: // 5
-                    let f6 = inst >> 26
-                    let sh = UInt64((inst >> 20) & 63)
+                    let f6 = inst &>> 26
+                    let sh = UInt64((inst &>> 20) & 63)
                     switch f6 {
                     case 0x00: x[rd] = a &>> sh
                     case 0x10: x[rd] = UInt64(bitPattern: Int64(bitPattern: a) &>> Int64(sh))
                     case 0x12: x[rd] = (a &>> sh) & 1                                   // BEXTI
                     case 0x18: x[rd] = (a &>> sh) | (a &<< (64 &- sh))                // RORI
                     case 0x0A:
-                        if (inst >> 20) & 0xFFF == 0x287 {                            // ORC.B
+                        if (inst &>> 20) & 0xFFF == 0x287 {                            // ORC.B
                             var r: UInt64 = 0
                             var i: UInt64 = 0
                             while i < 64 {
@@ -150,7 +174,7 @@ extension Hart {
                             x[rd] = r
                         } else { illegal(raw); continue }
                     case 0x1A:
-                        if (inst >> 20) & 0xFFF == 0x6B8 { x[rd] = a.byteSwapped }    // REV8
+                        if (inst &>> 20) & 0xFFF == 0x6B8 { x[rd] = a.byteSwapped }    // REV8
                         else { illegal(raw); continue }
                     default: illegal(raw); continue
                     }
@@ -167,11 +191,11 @@ extension Hart {
                 case 0:
                     x[rd] = sext32(a &+ immI(inst))
                 case 1:
-                    let f7 = inst >> 25
+                    let f7 = inst &>> 25
                     if f7 == 0 {
-                        x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: a) &<< ((inst >> 20) & 31)))
-                    } else if (inst >> 26) == 0x02 {                                   // SLLI.UW
-                        x[rd] = (a & 0xFFFF_FFFF) &<< UInt64((inst >> 20) & 63)
+                        x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: a) &<< ((inst &>> 20) & 31)))
+                    } else if (inst &>> 26) == 0x02 {                                   // SLLI.UW
+                        x[rd] = (a & 0xFFFF_FFFF) &<< UInt64((inst &>> 20) & 63)
                     } else if f7 == 0x30 {
                         let a32 = UInt32(truncatingIfNeeded: a)
                         switch rs2 {
@@ -182,8 +206,8 @@ extension Hart {
                         }
                     } else { illegal(raw); continue }
                 case 5:
-                    let f7 = inst >> 25
-                    let sh = (inst >> 20) & 31
+                    let f7 = inst &>> 25
+                    let sh = (inst &>> 20) & 31
                     let a32 = UInt32(truncatingIfNeeded: a)
                     if f7 == 0 {
                         x[rd] = sext32(UInt64(a32 &>> sh))
@@ -200,11 +224,28 @@ extension Hart {
             case 0x23: // STORE
                 let addr = x[rs1] &+ immS(inst)
                 let v = x[rs2]
+                let vpn = addr &>> 12
+                let e = s.pointee.wTLB! + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn {
+                    let hp = e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)
+                    switch f3 {
+                    case 3:
+                        if (addr & 7) == 0 { hp.assumingMemoryBound(to: UInt64.self).pointee = v; s.pointee.pc = pc &+ ilen; continue }
+                    case 2:
+                        if (addr & 3) == 0 { hp.assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: v); s.pointee.pc = pc &+ ilen; continue }
+                    case 0:
+                        hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self); s.pointee.pc = pc &+ ilen; continue
+                    case 1:
+                        if (addr & 1) == 0 { hp.assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: v); s.pointee.pc = pc &+ ilen; continue }
+                    default:
+                        break
+                    }
+                }
                 switch f3 {
-                case 0: if !store8(addr, v) { continue }
-                case 1: if !store16(addr, v) { continue }
-                case 2: if !store32(addr, v) { continue }
-                case 3: if !store64(addr, v) { continue }
+                case 0: if !storeSlow(addr, 1, v) { continue }
+                case 1: if !storeSlow(addr, 2, v) { continue }
+                case 2: if !storeSlow(addr, 4, v) { continue }
+                case 3: if !storeSlow(addr, 8, v) { continue }
                 default: illegal(raw); continue
                 }
                 s.pointee.pc = pc &+ ilen
@@ -212,8 +253,8 @@ extension Hart {
             case 0x33: // OP
                 let a = x[rs1]
                 let b = x[rs2]
-                let f7 = inst >> 25
-                switch (f7 << 3) | f3 {
+                let f7 = inst &>> 25
+                switch (f7 &<< 3) | f3 {
                 case 0x000: x[rd] = a &+ b
                 case 0x100: x[rd] = a &- b
                 case 0x001: x[rd] = a &<< b
@@ -285,8 +326,8 @@ extension Hart {
                 let b = x[rs2]
                 let a32 = UInt32(truncatingIfNeeded: a)
                 let b32 = UInt32(truncatingIfNeeded: b)
-                let f7 = inst >> 25
-                switch (f7 << 3) | f3 {
+                let f7 = inst &>> 25
+                switch (f7 &<< 3) | f3 {
                 case 0x000: x[rd] = sext32(UInt64(a32 &+ b32))
                 case 0x100: x[rd] = sext32(UInt64(a32 &- b32))
                 case 0x001: x[rd] = sext32(UInt64(a32 &<< (b32 & 31)))
@@ -382,11 +423,11 @@ extension Hart {
     // MARK: - Atomics
 
     func executeAMO(_ inst: UInt32, _ raw: UInt32, _ ilen: UInt64) {
-        let rd = Int((inst >> 7) & 31)
-        let rs1 = Int((inst >> 15) & 31)
-        let rs2 = Int((inst >> 20) & 31)
-        let f3 = (inst >> 12) & 7
-        let f5 = inst >> 27
+        let rd = Int((inst &>> 7) & 31)
+        let rs1 = Int((inst &>> 15) & 31)
+        let rs2 = Int((inst &>> 20) & 31)
+        let f3 = (inst &>> 12) & 7
+        let f5 = inst &>> 27
         let addr = x[rs1]
         let isD: Bool
         if f3 == 2 { isD = false } else if f3 == 3 { isD = true } else { illegal(raw); return }
@@ -462,16 +503,16 @@ extension Hart {
     // MARK: - Cache block operations (Zicboz / Zicbom)
 
     func executeCBO(_ inst: UInt32, _ raw: UInt32, _ ilen: UInt64) {
-        let rs1 = Int((inst >> 15) & 31)
-        let op = inst >> 20
+        let rs1 = Int((inst &>> 15) & 31)
+        let op = inst &>> 20
         let priv = s.pointee.priv
         switch op {
         case 0, 1, 2: // cbo.inval / clean / flush: caches are coherent, so these are no-ops.
             s.pointee.pc = s.pointee.pc &+ ilen
         case 4: // cbo.zero
             if priv != Priv.M {
-                if (s.pointee.menvcfg & (1 << 7)) == 0 { illegal(raw); return }
-                if priv == Priv.U && (s.pointee.senvcfg & (1 << 7)) == 0 { illegal(raw); return }
+                if (s.pointee.menvcfg & (1 &<< 7)) == 0 { illegal(raw); return }
+                if priv == Priv.U && (s.pointee.senvcfg & (1 &<< 7)) == 0 { illegal(raw); return }
             }
             let base = x[rs1] & ~UInt64(63)
             if translate(base, Hart.accStore) == nil { return }

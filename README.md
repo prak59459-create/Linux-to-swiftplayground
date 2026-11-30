@@ -1,1 +1,144 @@
-# Linux-to-swiftplayground
+# SwiftLinux — Swift Playgrounds で本物の Linux を動かす
+
+SwiftLinux は、**Swift だけで書いた RISC-V 64bit 仮想マシン**の上で、無改造の Linux カーネルと
+Linux ディストリビューションを iPad の Swift Playgrounds から起動するアプリです。
+ファームウェア（UEFI）も Swift で自作しているので、ISO から好きなディストリをインストールしたり、
+GUI デスクトップを動かしたりできます。
+
+```
+┌──────────────────────── iPad / Swift Playgrounds ────────────────────────┐
+│  SwiftUI アプリ: VM 一覧・ターミナル・画面表示・設定・OS ダウンロード    │
+├──────────────────────────────────────────────────────────────────────────┤
+│  自作 UEFI ファームウェア (Swift)  │  SBI v2.0 (Swift, M モード不要)      │
+├──────────────────────────────────────────────────────────────────────────┤
+│  RV64GC CPU (M/S/U, Sv39/Sv48, F/D, A, C, Zba/Zbb/Zbs/Zicond/Zicboz, Sstc) │
+│  PLIC / CLINT / 16550 UART / Goldfish RTC / virtio-mmio                    │
+│  virtio: blk・net(NAT)・rng・9p(ファイル共有)・input(キーボード/タブレット)  │
+│  simple-framebuffer / UEFI GOP (グラフィック画面)                          │
+└──────────────────────────────────────────────────────────────────────────┘
+          ↓ 起動するもの: Linux 6.18 + Alpine Linux（同梱）, Debian, Ubuntu …
+```
+
+## できること
+
+- **本物の Linux** が動きます（同梱: Linux 6.18 LTS + Alpine Linux 3.24）。`apk add` で何でも追加できます。
+- **自作 UEFI**: Swift で実装した UEFI 2.10 ファームウェア。GPT/MBR/El Torito(ISO)、FAT、GOP、
+  ブートマネージャ（起動直後に `Esc` でメニュー）、UEFI 変数（NVRAM、`efibootmgr` 対応）、
+  ランタイムサービス（時計・変数・リセット）を備え、GRUB や Linux の EFI スタブをそのまま起動できます。
+  公式の Alpine Linux riscv64 ISO が無改造で起動することを確認しています。
+- **好きな OS を入れる**: アプリ内から Alpine / Debian / Ubuntu / openSUSE の公式インストーラ ISO を
+  ダウンロードして仮想ディスクにインストールできます。ファイルアプリから ISO やディスクイメージを
+  読み込むこともできます（RISC-V 64bit / UEFI 起動対応のもの）。
+- **永続ディスク**: 仮想ディスクはアプリ内に保存され、再起動後も残ります（スパースファイル）。
+- **ネットワーク**: ユーザーモード NAT（DHCP・DNS・TCP・UDP・ping）。`apk add` や `curl` が使えます。
+  iPad 側のポートをゲストへ転送することもできます（例: iPad:2222 → ゲスト:22）。
+- **GUI 画面**: フレームバッファ表示と virtio キーボード／タブレット（タッチ操作、トラックパッド、
+  2 本指タップで右クリック）。同梱 Alpine では `setup-desktop` で X11 デスクトップを導入できます。
+- **ホストとのファイル共有**: 9P (virtio-9p) でアプリの `Shared` フォルダ、またはファイルアプリで
+  選んだ任意のフォルダをゲストの `/mnt/host` に共有します。
+- **ターミナル**: xterm 互換（256 色・代替画面・日本語の全角表示）。Esc / Ctrl / 矢印などの
+  補助キーバー、ハードウェアキーボード、コピー＆ペースト、スクロールバック対応。
+
+## iPad での使い方
+
+1. iPad の Safari でこのリポジトリを開き、**Code → Download ZIP** でダウンロードします。
+2. ファイルアプリで ZIP を展開します。
+3. `SwiftLinux.swiftpm`（または高速版 `SwiftLinuxFast.swiftpm`）をタップして Swift Playgrounds で開きます。
+4. ▶︎（実行）を押します。初回は同梱の Alpine Linux が展開され、仮想マシンが作られます。
+5. 「起動」を押すと UEFI → Linux の順に起動し、ターミナルに `root@swiftlinux:~#` が表示されます。
+
+### 2 つのパッケージ
+
+| パッケージ | 内容 |
+|---|---|
+| `SwiftLinux.swiftpm` | 追加のコンパイラフラグなし。Swift Playgrounds で確実に開けます。Swift Playgrounds は最適化なしでビルドするため速度は控えめです。 |
+| `SwiftLinuxFast.swiftpm` | 同じソースを `-Ounchecked` 最適化でビルドする版。数倍〜10 倍程度高速です。Swift Playgrounds のバージョンによっては `unsafeFlags` を受け付けず開けない可能性があります。その場合は通常版を使うか、Mac の Xcode で開いてください。 |
+
+2 つは別アプリ（別のバンドル ID）としてインストールされ、仮想マシンのデータも別々です。
+
+### 速度の目安
+
+Linux 上で計測した値（x86-64、参考値）です。iPad では機種によって変わります。
+
+| ビルド | 速度 | Alpine の起動（UEFI → ログイン） |
+|---|---|---|
+| 最適化なし（通常版） | 約 60 MIPS | 約 1 分 |
+| `-Ounchecked`（高速版） | 約 150〜300 MIPS | 約 15〜20 秒 |
+
+インタプリタ型のエミュレータなので、Debian などの大きなディストリのインストールや GUI デスクトップは
+かなり時間がかかります。高速版の利用をおすすめします。
+
+## 仮想マシンの操作
+
+- **ターミナル**: タップでキーボード表示。下の補助キーバーで `esc` `tab` `ctrl`（次の 1 文字に Ctrl）
+  `alt` 矢印 `^C` などを入力できます。ピンチの代わりに `A-`/`A+` ボタンで文字サイズを変更します。
+  画面サイズをゲストに伝えるには ⤢ ボタン（`stty cols … rows …` を送信）を押します。
+- **画面**（設定で「グラフィック画面」を有効にした場合）: ツールバーで端末と画面を切り替えます。
+  タッチ＝左クリック／ドラッグ、2 本指タップ＝右クリック、トラックパッドのスクロール＝ホイール。
+- **電源**: ⏻ メニューから「シャットダウン（poweroff を送信）」「リセット」「強制終了」。
+- **設定**（⚙︎）: メモリ、起動方式（UEFI / Linux 直接起動 / カスタムファームウェア）、ディスクの追加・作成、
+  ISO のダウンロード、ネットワークとポート転送、画面解像度、共有フォルダ。
+
+### 同梱 Alpine Linux のヒント
+
+```sh
+apk add python3 gcc musl-dev   # パッケージの追加
+ls /mnt/host                   # iPad と共有されたフォルダ
+setup-desktop && startx        # X11 デスクトップ（画面を有効にして「画面」側で startx）
+resize-rootfs                  # 仮想ディスクを大きくしたあとにルートを拡張
+```
+
+### 他のディストリをインストールする
+
+1. ＋ →「OSをダウンロードしてインストール」で OS を選ぶ（空のディスク＋インストーラ ISO が用意されます）。
+2. 起動するとファームウェアが ISO の `\EFI\BOOT\BOOTRISCV64.EFI`（GRUB など）を起動します。
+3. インストーラの指示に従ってディスク（`/dev/vda`）へインストールします。インストーラが UEFI 変数に
+   ブートエントリを登録するので、次回からはディスクから起動します。設定で ISO を取り外しても構いません。
+4. 起動直後に `Esc` を押すと自作 UEFI のブートメニューが開き、起動するデバイスを選べます。
+
+## しくみ（技術メモ）
+
+- **CPU** (`Core/CPU`): RV64IMAFDC + Zicsr/Zifencei/Zicntr/Zihintpause/Zba/Zbb/Zbc/Zbs/Zicond/Zicboz/Sstc。
+  M/S/U の 3 モード、Sv39/Sv48 のページング（ハードウェア A/D 更新）、ソフトウェア TLB。
+  圧縮命令は 64Ki エントリの展開表で 32bit 命令に変換して実行します。浮動小数点は IEEE 754 の
+  丸めモードと例外フラグを誤差なし変換（TwoSum / FMA）で再現しています。
+  最適化なしビルドでも速いように、状態は生ポインタ経由で持ち、メモリアクセスの高速経路をインライン化しています。
+- **ボード** (`Core/Machine`): QEMU の `virt` マシンと互換のメモリマップ（DRAM 0x8000_0000、
+  UART 0x1000_0000、PLIC 0x0C00_0000、CLINT 0x0200_0000 …）。デバイスツリーは Swift で生成します。
+- **SBI** (`Core/Firmware/SBI.swift`): BASE/TIME/IPI/RFENCE/HSM/SRST/DBCN を Swift で実装し、
+  OpenSBI なしで S モードのカーネルを起動します（M モードも実装済みなので OpenSBI 等の実ファームウェアも起動可能）。
+- **UEFI** (`Core/UEFI`): サービステーブルやプロトコル構造体はゲストメモリ上に本物と同じ形で置き、
+  関数ポインタだけを RAM 外の「ゲート」領域に向けています。ゲストがゲートへジャンプすると
+  エミュレータが Swift の実装を呼び出し、`ra` へ戻ります。PE/COFF ローダ、FAT、GPT/MBR、El Torito、
+  GOP、LoadFile2(initrd)、RNG、RISCV_EFI_BOOT_PROTOCOL、SetVirtualAddressMap を実装しています。
+- **ネットワーク** (`Core/Net`): Ethernet/ARP/IPv4/TCP/UDP/ICMP/DHCP を Swift で処理し、
+  TCP/UDP は iPad の BSD ソケットに中継します（特権不要）。DNS は iPad のリゾルバで解決します。
+- **ディスクイメージ**: 同梱イメージは 1MiB ごとに DEFLATE 圧縮しゼロ領域を省いた独自の
+  スパース形式 `.svmz`（`scripts/svmz.py`）です。展開は Swift の inflate 実装（iOS では Compression.framework）で行います。
+
+## 開発者向け（Linux / macOS のコマンドライン）
+
+```sh
+swift build -c release
+.build/release/rvemu -uefi -drive disk.img -m 512                     # UEFI で起動
+.build/release/rvemu -kernel Image -initrd initrd.gz -append "console=ttyS0"   # 直接起動
+.build/release/rvemu -uefi -cdrom alpine-standard-riscv64.iso -m 512   # ISO から起動
+```
+
+主なオプション: `-m MB`、`-drive file`、`-cdrom file`、`-nonet`、`-share dir`、`-display 1024x768`、
+`-screenshot out.png`、`-nvram file`、`-bios fw.bin`（M モードファームウェア）。
+
+- `guest/kernel/swiftvm.config` — 同梱カーネルの設定（riscv `defconfig` に追加するフラグメント）
+- `guest/alpine/overlay` — 同梱 Alpine に追加するファイル
+- `scripts/build-alpine-image.sh` — カーネルと Alpine から同梱ディスクを作る（エミュレータ自身でパッケージを導入）
+- `scripts/make-fast-variant.sh` — `SwiftLinuxFast.swiftpm` を生成
+- `Tools/uicheck/check.sh` — iOS 用 UI コードを Linux 上でスタブに対して型チェック
+
+## 同梱バイナリについて
+
+`Resources/alpine.svmz` には次のものが含まれます。
+
+- Linux カーネル 6.18.66（GPL-2.0）: <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz> を
+  `guest/kernel/swiftvm.config` で設定してビルドしたもの（無改造）。
+- Alpine Linux 3.24 のパッケージ（各パッケージのライセンスに従います）: ソースは
+  <https://gitlab.alpinelinux.org/alpine/aports> から入手できます。

@@ -69,9 +69,9 @@ public final class Hart {
         s.pointee.pc = pc
         s.pointee.priv = Priv.M
         // RV64 with A C D F I M S U
-        let ext: UInt64 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20)
-        s.pointee.misa = (2 << 62) | ext
-        s.pointee.mstatus = (2 << 32) | (2 << 34)   // UXL = SXL = 64
+        let ext: UInt64 = (1 &<< 0) | (1 &<< 2) | (1 &<< 3) | (1 &<< 5) | (1 &<< 8) | (1 &<< 12) | (1 &<< 18) | (1 &<< 20)
+        s.pointee.misa = (2 &<< 62) | ext
+        s.pointee.mstatus = (2 &<< 32) | (2 &<< 34)   // UXL = SXL = 64
         s.pointee.stimecmp = UInt64.max
         s.pointee.sbiTimecmp = UInt64.max
         pmpcfg = [UInt64](repeating: 0, count: 16)
@@ -94,28 +94,28 @@ public final class Hart {
         let p = UnsafeMutableRawPointer(tlb)
         // Setting every byte to 0xFF makes every tag UInt64.max (invalid).
         memset(p, 0xFF, tlbCount * MemoryLayout<TLBEntry>.stride)
-        s.pointee.fetchPage = UInt64.max
+        s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         updateContext()
     }
 
     /// Invalidate translations of a single virtual page in all sets.
     public func flushTLBPage(_ va: UInt64) {
-        let vpn = va >> 12
+        let vpn = va &>> 12
         let idx = Int(truncatingIfNeeded: vpn & Hart.tlbMask)
         let sets = Hart.dataSets * 2 + Hart.fetchSets
         for set in 0..<sets {
             let e = tlb + ((set << Hart.tlbBits) + idx)
             if e.pointee.tag == vpn { e.pointee.tag = UInt64.max; e.pointee.host = nil }
         }
-        s.pointee.fetchPage = UInt64.max
+        s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
     }
 
     /// Recompute which TLB sets are active (after priv/satp/mstatus changes).
     public func updateContext() {
         let st = s.pointee
-        let bare = (st.satp >> 60) == 0
+        let bare = (st.satp &>> 60) == 0
         // fetch context
         if st.priv == Priv.M || bare {
             s.pointee.xTLB = fetchSet(2)
@@ -141,7 +141,7 @@ public final class Hart {
         }
         s.pointee.rTLB = dataSet(set, write: false)
         s.pointee.wTLB = dataSet(set, write: true)
-        s.pointee.fetchPage = UInt64.max
+        s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
     }
 
@@ -159,23 +159,23 @@ public final class Hart {
         if acc != Hart.accFetch && eff == Priv.M && (st.mstatus & MStatus.MPRV) != 0 {
             eff = (st.mstatus & MStatus.MPP) >> MStatus.mppShift
         }
-        let mode = st.satp >> 60
+        let mode = st.satp &>> 60
         if eff == Priv.M || mode == 0 {
             return va
         }
         let levels: Int
         if mode == 8 {
             levels = 3
-            let top = Int64(bitPattern: va) >> 38
+            let top = Int64(bitPattern: va) &>> 38
             if top != 0 && top != -1 { pageFault(va, acc); return nil }
         } else if mode == 9 {
             levels = 4
-            let top = Int64(bitPattern: va) >> 47
+            let top = Int64(bitPattern: va) &>> 47
             if top != 0 && top != -1 { pageFault(va, acc); return nil }
         } else {
             pageFault(va, acc); return nil
         }
-        var a = (st.satp & 0x0000_0FFF_FFFF_FFFF) << 12
+        var a = (st.satp & 0x0000_0FFF_FFFF_FFFF) &<< 12
         var i = levels - 1
         while i >= 0 {
             let vpnI = (va >> (12 + 9 * UInt64(i))) & 0x1FF
@@ -210,7 +210,7 @@ public final class Hart {
                         if !w { pageFault(va, acc); return nil }
                     }
                 }
-                let ppn = (pte >> 10) & 0x0000_0FFF_FFFF_FFFF
+                let ppn = (pte &>> 10) & 0x0000_0FFF_FFFF_FFFF
                 // superpage alignment
                 if i > 0 {
                     let mask: UInt64 = (UInt64(1) << (9 * UInt64(i))) - 1
@@ -224,9 +224,9 @@ public final class Hart {
                     hp.storeBytes(of: pte, as: UInt64.self)
                 }
                 let pageMask: UInt64 = (UInt64(1) << (12 + 9 * UInt64(i))) - 1
-                return ((ppn << 12) & ~pageMask) | (va & pageMask)
+                return ((ppn &<< 12) & ~pageMask) | (va & pageMask)
             }
-            a = ((pte >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
+            a = ((pte &>> 10) & 0x0000_0FFF_FFFF_FFFF) &<< 12
             i -= 1
         }
         pageFault(va, acc)
@@ -246,16 +246,16 @@ public final class Hart {
     // MARK: - Data access (fast path + slow path)
 
     @inline(__always) func rEntry(_ va: UInt64) -> UnsafeMutablePointer<TLBEntry> {
-        return s.pointee.rTLB! + Int(truncatingIfNeeded: (va >> 12) & Hart.tlbMask)
+        return s.pointee.rTLB! + Int(truncatingIfNeeded: (va &>> 12) & 1023)
     }
 
     @inline(__always) func wEntry(_ va: UInt64) -> UnsafeMutablePointer<TLBEntry> {
-        return s.pointee.wTLB! + Int(truncatingIfNeeded: (va >> 12) & Hart.tlbMask)
+        return s.pointee.wTLB! + Int(truncatingIfNeeded: (va &>> 12) & 1023)
     }
 
     public func load8(_ va: UInt64) -> UInt64? {
         let e = rEntry(va)
-        if e.pointee.tag == va >> 12 {
+        if e.pointee.tag == va &>> 12 {
             return UInt64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: va & 0xFFF), as: UInt8.self))
         }
         return loadSlow(va, 1)
@@ -263,7 +263,7 @@ public final class Hart {
 
     public func load16(_ va: UInt64) -> UInt64? {
         let e = rEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 1) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 1) == 0 {
             return UInt64((e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee)
         }
         return loadSlow(va, 2)
@@ -271,7 +271,7 @@ public final class Hart {
 
     public func load32(_ va: UInt64) -> UInt64? {
         let e = rEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 3) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 3) == 0 {
             return UInt64((e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
         }
         return loadSlow(va, 4)
@@ -279,7 +279,7 @@ public final class Hart {
 
     public func load64(_ va: UInt64) -> UInt64? {
         let e = rEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 7) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 7) == 0 {
             return (e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
         }
         return loadSlow(va, 8)
@@ -287,7 +287,7 @@ public final class Hart {
 
     public func store8(_ va: UInt64, _ v: UInt64) -> Bool {
         let e = wEntry(va)
-        if e.pointee.tag == va >> 12 {
+        if e.pointee.tag == va &>> 12 {
             e.pointee.host!.storeBytes(of: UInt8(truncatingIfNeeded: v), toByteOffset: Int(truncatingIfNeeded: va & 0xFFF), as: UInt8.self)
             return true
         }
@@ -296,7 +296,7 @@ public final class Hart {
 
     public func store16(_ va: UInt64, _ v: UInt64) -> Bool {
         let e = wEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 1) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 1) == 0 {
             (e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: v)
             return true
         }
@@ -305,7 +305,7 @@ public final class Hart {
 
     public func store32(_ va: UInt64, _ v: UInt64) -> Bool {
         let e = wEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 3) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 3) == 0 {
             (e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: v)
             return true
         }
@@ -314,7 +314,7 @@ public final class Hart {
 
     public func store64(_ va: UInt64, _ v: UInt64) -> Bool {
         let e = wEntry(va)
-        if e.pointee.tag == va >> 12 && (va & 7) == 0 {
+        if e.pointee.tag == va &>> 12 && (va & 7) == 0 {
             (e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = v
             return true
         }
@@ -336,7 +336,7 @@ public final class Hart {
         guard let pa = translate(va, Hart.accLoad) else { return nil }
         if let hp = bus.hostPointer(pa) {
             let e = rEntry(va)
-            e.pointee.tag = va >> 12
+            e.pointee.tag = va &>> 12
             e.pointee.host = hp - Int(truncatingIfNeeded: pa & 0xFFF)
             switch size {
             case 1: return UInt64(hp.load(as: UInt8.self))
@@ -357,7 +357,7 @@ public final class Hart {
         if (va & UInt64(size - 1)) != 0 {
             // Misaligned: check both pages first so we do not partially write on fault.
             if translate(va, Hart.accStore) == nil { return false }
-            if ((va &+ UInt64(size - 1)) >> 12) != (va >> 12) {
+            if ((va &+ UInt64(size - 1)) &>> 12) != (va &>> 12) {
                 if translate(va &+ UInt64(size - 1), Hart.accStore) == nil { return false }
             }
             var i = 0
@@ -370,7 +370,7 @@ public final class Hart {
         guard let pa = translate(va, Hart.accStore) else { return false }
         if let hp = bus.hostPointer(pa), bus.isWritableRAM(pa) {
             let e = wEntry(va)
-            e.pointee.tag = va >> 12
+            e.pointee.tag = va &>> 12
             e.pointee.host = hp - Int(truncatingIfNeeded: pa & 0xFFF)
             switch size {
             case 1: hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self)
@@ -394,7 +394,7 @@ public final class Hart {
     /// firmware gate redirected execution.
     @inline(never) func fetchSlow() -> UInt32? {
         let pc = s.pointee.pc
-        let vpn = pc >> 12
+        let vpn = pc &>> 12
         let xe = s.pointee.xTLB! + Int(truncatingIfNeeded: vpn & Hart.tlbMask)
         var page: UnsafeMutableRawPointer
         if xe.pointee.tag == vpn, let h = xe.pointee.host {
@@ -413,13 +413,13 @@ public final class Hart {
             xe.pointee.tag = vpn
             xe.pointee.host = page
         }
-        s.pointee.fetchPage = vpn
+        s.pointee.fetchBase = vpn &<< 12
         s.pointee.fetchHost = page
         let off = Int(truncatingIfNeeded: pc & 0xFFF)
         let lo = UInt32((page + off).assumingMemoryBound(to: UInt16.self).pointee)
         if (lo & 3) != 3 { return lo }
         if off <= 0xFFC {
-            return lo | (UInt32((page + off + 2).assumingMemoryBound(to: UInt16.self).pointee) << 16)
+            return lo | (UInt32((page + off + 2).assumingMemoryBound(to: UInt16.self).pointee) &<< 16)
         }
         // 32-bit instruction crossing a page boundary
         let pc2 = pc &+ 2
@@ -429,19 +429,19 @@ public final class Hart {
             return nil
         }
         // Do not cache: next fetch will re-validate.
-        s.pointee.fetchPage = UInt64.max
+        s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
-        return lo | (UInt32(hp2.assumingMemoryBound(to: UInt16.self).pointee) << 16)
+        return lo | (UInt32(hp2.assumingMemoryBound(to: UInt16.self).pointee) &<< 16)
     }
 
     // MARK: - Virtual memory helpers for firmware / debugger
 
     /// Translate without side effects on failure (no exception raised). Uses S-mode rules with SUM.
     public func probeTranslate(_ va: UInt64) -> UInt64? {
-        let mode = s.pointee.satp >> 60
+        let mode = s.pointee.satp &>> 60
         if mode == 0 { return va }
         let levels = mode == 9 ? 4 : 3
-        var a = (s.pointee.satp & 0x0000_0FFF_FFFF_FFFF) << 12
+        var a = (s.pointee.satp & 0x0000_0FFF_FFFF_FFFF) &<< 12
         var i = levels - 1
         while i >= 0 {
             let vpnI = (va >> (12 + 9 * UInt64(i))) & 0x1FF
@@ -449,11 +449,11 @@ public final class Hart {
             let pte = hp.load(as: UInt64.self)
             if (pte & 1) == 0 { return nil }
             if (pte & 0xA) != 0 {
-                let ppn = (pte >> 10) & 0x0000_0FFF_FFFF_FFFF
+                let ppn = (pte &>> 10) & 0x0000_0FFF_FFFF_FFFF
                 let pageMask: UInt64 = (UInt64(1) << (12 + 9 * UInt64(i))) - 1
-                return ((ppn << 12) & ~pageMask) | (va & pageMask)
+                return ((ppn &<< 12) & ~pageMask) | (va & pageMask)
             }
-            a = ((pte >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
+            a = ((pte &>> 10) & 0x0000_0FFF_FFFF_FFFF) &<< 12
             i -= 1
         }
         return nil
