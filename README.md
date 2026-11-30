@@ -33,6 +33,8 @@ GUI デスクトップを動かしたりできます。
   ランタイムサービス（時計・変数・リセット）を備え、GRUB や Linux の EFI スタブをそのまま起動できます。
   公式の Alpine Linux 3.24 riscv64 ISO（ログインまで）と Debian 13 riscv64 netinst ISO
   （GRUB のグラフィカルメニュー → インストーラの言語選択画面まで）が無改造で起動することを確認しています。
+  さらに Alpine の ISO から仮想ディスクへインストール（`setup-alpine`／`setup-disk -m sys`）し、
+  ISO を外して再起動すると、インストールされた GRUB 2.14 → Alpine の LTS カーネルで起動することも確認済みです。
 - **好きな OS を入れる**: アプリ内から Alpine / Debian / Ubuntu / openSUSE の公式インストーラ ISO を
   ダウンロードして仮想ディスクにインストールできます。ファイルアプリから ISO やディスクイメージを
   読み込むこともできます（RISC-V 64bit / UEFI 起動対応のもの）。

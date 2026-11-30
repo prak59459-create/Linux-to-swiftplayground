@@ -164,6 +164,8 @@ final class TerminalUIView: UIView, UIKeyInput {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Ignore transient zero-sized layouts (they would truncate the screen).
+        guard bounds.width > cellW * 20, bounds.height > cellH * 5 else { return }
         let cols = max(20, Int(bounds.width / cellW))
         let rows = max(5, Int(bounds.height / cellH))
         let t = session.terminal

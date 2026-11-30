@@ -54,15 +54,15 @@ public final class MemoryRegion {
         return pa &- base < size
     }
 
-    /// Zero the whole region (used on reset).
+    /// Zero the whole region (used on reset) and give the pages back to the OS.
     public func clear() {
         if mapped {
-            // Give pages back to the OS where possible.
-            #if os(Linux)
-            _ = madvise(host, Int(size), 4 /* MADV_DONTNEED */)
-            #else
-            memset(host, 0, Int(size))
-            #endif
+            // Replace the mapping with fresh zero pages at the same address. This
+            // avoids touching (and therefore committing) every page of guest RAM.
+            let p = mmap(host, Int(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)
+            if p == nil || p == MAP_FAILED || p != host {
+                memset(host, 0, Int(size))
+            }
         } else {
             memset(host, 0, Int(size))
         }

@@ -64,6 +64,26 @@ public final class BootManager {
                 options.append(Option(title: "EFI Boot: \(diskName(d))", kind: .file(device: d, path: "\\EFI\\BOOT\\BOOTRISCV64.EFI")))
             }
         }
+        // Boot loaders installed without a boot entry (e.g. grub-install --no-nvram):
+        // look for \EFI\<vendor>\*riscv64.efi on every EFI system partition.
+        for d in fw.disks where d.isPartition {
+            guard let fs = d.fat, let vendors = fs.listDirectory("\\EFI") else { continue }
+            for v in vendors where v.isDir && v.name.uppercased() != "BOOT" {
+                guard let files = fs.listDirectory("\\EFI\\" + v.name) else { continue }
+                for f in files where !f.isDir && f.name.lowercased().hasSuffix("riscv64.efi") {
+                    let path = "\\EFI\\\(v.name)\\\(f.name)"
+                    let known = options.contains { opt in
+                        if case .loadOption(_, let lo) = opt.kind {
+                            return DevicePath.text(lo.devicePath).lowercased().hasSuffix(path.lowercased())
+                        }
+                        return false
+                    }
+                    if !known {
+                        options.append(Option(title: "\(v.name) (\(f.name)) – \(diskName(d))", kind: .file(device: d, path: path)))
+                    }
+                }
+            }
+        }
         options.append(Option(title: "Reboot", kind: .reboot))
         options.append(Option(title: "Power off", kind: .powerOff))
     }
@@ -100,9 +120,22 @@ public final class BootManager {
         fw.variables.setVolatile("PlatformLangCodes", Array("en-US".utf8) + [0])
         fw.variables.setVolatile("Lang", Array("eng".utf8) + [0])
         fw.variables.setVolatile("LangCodes", Array("eng".utf8) + [0])
-        fw.variables.setVolatile("OsIndicationsSupported", DevicePath.le64(0))
+        fw.variables.setVolatile("OsIndicationsSupported", DevicePath.le64(1))  // BOOT_TO_FW_UI
         out("\u{1B}[0m\nSwiftVM UEFI Firmware v1.0 (RISC-V 64-bit)\n")
-        if let d = defaultOption {
+        // "Reboot into firmware setup" (e.g. GRUB's fwsetup / systemctl reboot --firmware-setup)
+        var toSetup = false
+        if let ind = fw.variables.get("OsIndications", .globalVariable), let first = ind.data.first, (first & 1) != 0 {
+            toSetup = true
+            var data = ind.data
+            data[0] &= ~UInt8(1)
+            fw.variables.set("OsIndications", .globalVariable, ind.attributes, data)
+        }
+        if toSetup {
+            selection = defaultOption ?? 0
+            message = "Firmware setup requested by the operating system."
+            state = .menu
+            menuDirty = true
+        } else if let d = defaultOption {
             selection = d
             state = .countdown(deadline: Machine.monotonicNs() + UInt64(timeoutSeconds) * 1_000_000_000, lastShown: -1)
         } else {
