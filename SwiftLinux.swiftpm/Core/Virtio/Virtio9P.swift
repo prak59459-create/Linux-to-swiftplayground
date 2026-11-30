@@ -369,6 +369,7 @@ public final class Virtio9P: VirtioBackend {
             w.u32(UInt32(sv.f_bsize))
             w.u64(UInt64(sv.f_blocks)); w.u64(UInt64(sv.f_bfree)); w.u64(UInt64(sv.f_bavail))
             w.u64(UInt64(sv.f_files)); w.u64(UInt64(sv.f_ffree)); w.u64(0); w.u32(255)
+            _ = w
             return reply(9, tag, w.b)
         case 116: // Tread
             let fid = r.u32(); let offset = r.u64(); let count = Int(r.u32())
@@ -427,18 +428,18 @@ public final class Virtio9P: VirtioBackend {
         w.u32(UInt32(st.st_mode))
         w.u32(0); w.u32(0)                // uid/gid: present everything as root-owned
         w.u64(UInt64(st.st_nlink))
-        w.u64(UInt64(st.st_rdev))
-        w.u64(UInt64(st.st_size))
-        w.u64(UInt64(st.st_blksize))
-        w.u64(UInt64(st.st_blocks))
+        w.u64(UInt64(bitPattern: Int64(st.st_rdev)))
+        w.u64(UInt64(bitPattern: Int64(st.st_size)))
+        w.u64(UInt64(bitPattern: Int64(st.st_blksize)))
+        w.u64(UInt64(bitPattern: Int64(st.st_blocks)))
         #if os(Linux)
         let at = st.st_atim, mt = st.st_mtim, ct = st.st_ctim
         #else
         let at = st.st_atimespec, mt = st.st_mtimespec, ct = st.st_ctimespec
         #endif
-        w.u64(UInt64(at.tv_sec)); w.u64(UInt64(at.tv_nsec))
-        w.u64(UInt64(mt.tv_sec)); w.u64(UInt64(mt.tv_nsec))
-        w.u64(UInt64(ct.tv_sec)); w.u64(UInt64(ct.tv_nsec))
+        w.u64(UInt64(bitPattern: Int64(at.tv_sec))); w.u64(UInt64(bitPattern: Int64(at.tv_nsec)))
+        w.u64(UInt64(bitPattern: Int64(mt.tv_sec))); w.u64(UInt64(bitPattern: Int64(mt.tv_nsec)))
+        w.u64(UInt64(bitPattern: Int64(ct.tv_sec))); w.u64(UInt64(bitPattern: Int64(ct.tv_nsec)))
         w.u64(0); w.u64(0); w.u64(0); w.u64(0)
         return w.b
     }

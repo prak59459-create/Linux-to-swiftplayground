@@ -8,6 +8,11 @@ import Glibc
 import Darwin
 #endif
 
+/// poll(2) under a name that methods called `poll` cannot shadow.
+func sysPoll(_ fds: UnsafeMutablePointer<pollfd>, _ n: Int, _ timeout: Int32) -> Int32 {
+    return poll(fds, nfds_t(n), timeout)
+}
+
 enum Sock {
     #if os(Linux)
     static let stream = Int32(SOCK_STREAM.rawValue)
@@ -45,7 +50,7 @@ enum Sock {
         if fd < 0 { return -1 }
         setNonBlocking(fd)
         var one: Int32 = 1
-        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), 1 /* TCP_NODELAY */, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = makeAddr(ip, port)
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }

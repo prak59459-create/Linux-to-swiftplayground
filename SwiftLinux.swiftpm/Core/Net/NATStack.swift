@@ -667,7 +667,7 @@ public final class NATStack {
         } else {
             if fds.isEmpty { housekeeping(); return }
             results = fds
-            _ = results.withUnsafeMutableBufferPointer { Foundation.poll($0.baseAddress!, nfds_t($0.count), 0) }
+            _ = results.withUnsafeMutableBufferPointer { sysPoll($0.baseAddress!, $0.count, 0) }
         }
         for (i, r) in results.enumerated() where r.revents != 0 {
             let kind = kinds[i]
