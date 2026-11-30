@@ -1,0 +1,4 @@
+/dev/vda2       /               ext4    rw,relatime,errors=remount-ro  0 1
+/dev/vda1       /boot/efi       vfat    rw,noauto,umask=0077           0 2
+tmpfs           /tmp            tmpfs   nosuid,nodev,size=50%          0 0
+hostshare       /mnt/host       9p      trans=virtio,version=9p2000.L,msize=262144,nofail  0 0

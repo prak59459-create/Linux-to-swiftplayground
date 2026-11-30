@@ -3,6 +3,21 @@ import VMCore
 
 setvbuf(stdout, nil, _IONBF, 0)
 var args = Array(CommandLine.arguments.dropFirst())
+if args.first == "unpack" {
+    let t0 = Date()
+    try SVMZ.unpack(from: args[1], to: args[2]) { p in fputs(String(format: "\r%.0f%%", p * 100), stderr) }
+    fputs(String(format: "\nunpacked in %.1fs\n", Date().timeIntervalSince(t0)), stderr)
+    exit(0)
+}
+if args.first == "termtest" {
+    let t = TerminalEmulator(cols: 20, rows: 5)
+    t.onResponse = { print("response:", String(decoding: $0, as: UTF8.self).debugDescription) }
+    t.feed(Array("hello\r\nworld 日本語\u{1B}[1;31mred\u{1B}[0m\r\n\u{1B}[6n".utf8))
+    t.feed(Array("abcdefghijklmnopqrstuvwxyz0123456789\r\n\u{1B}[2;3Hxx\u{1B}[K".utf8))
+    print(t.text())
+    print("cursor", t.cursorX, t.cursorY)
+    exit(0)
+}
 var config = MachineConfig()
 var kernel: String? = nil
 var initrd: String? = nil

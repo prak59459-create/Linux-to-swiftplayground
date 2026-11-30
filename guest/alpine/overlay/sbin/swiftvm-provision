@@ -1,0 +1,39 @@
+#!/bin/sh
+# Runs once while building the bundled image (as PID 1), then powers off.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -o remount,rw /
+echo "=== SwiftLinux provisioning ==="
+ip link set lo up
+ip link set eth0 up
+udhcpc -i eth0 -q -n -t 10 || echo "DHCP failed"
+printf 'http://dl-cdn.alpinelinux.org/alpine/v3.24/main\nhttp://dl-cdn.alpinelinux.org/alpine/v3.24/community\n' > /etc/apk/repositories
+apk update
+apk add alpine-base bash bash-completion nano vim less htop curl ca-certificates openssh-client \
+    e2fsprogs e2fsprogs-extra sfdisk util-linux-misc file tree git tmux fastfetch dosfstools || echo "APK FAILED"
+for s in devfs dmesg mdev; do rc-update add $s sysinit; done
+for s in hostname bootmisc sysctl seedrng; do rc-update add $s boot; done
+for s in networking local; do rc-update add $s default; done
+for s in killprocs savecache mount-ro; do rc-update add $s shutdown; done
+# Faster boot: do not wait for DHCP in the foreground
+mkdir -p /etc/udhcpc
+echo 'NO_GATEWAY=' > /etc/udhcpc/udhcpc.conf
+sed -i 's/^#rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf
+sed -i 's/^#rc_logger=.*/rc_logger="NO"/' /etc/rc.conf
+passwd -d root >/dev/null 2>&1
+sed -i 's#^root:x:0:0:root:/root:/bin/sh#root:x:0:0:root:/root:/bin/bash#' /etc/passwd
+printf 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.24/community\n' > /etc/apk/repositories
+mkdir -p /mnt/host /boot/efi
+cat > /root/.bashrc <<'RCEOF'
+export PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+alias ls='ls --color=auto'
+alias ll='ls -la'
+RCEOF
+echo '[ -f ~/.bashrc ] && . ~/.bashrc' > /root/.bash_profile
+rm -rf /var/cache/apk/*
+rm -f /sbin/swiftvm-provision
+sync
+echo "=== provisioning done ==="
+poweroff -f

@@ -1,0 +1,11 @@
+# /etc/inittab for SwiftLinux (Alpine Linux on SwiftVM)
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+
+# Serial console (terminal view in the app) and the graphical console
+ttyS0::respawn:/sbin/getty -n -l /usr/local/bin/autologin -L 0 ttyS0 xterm-256color
+tty1::respawn:/sbin/getty -n -l /usr/local/bin/autologin 38400 tty1 linux
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Grow partition 2 and the ext4 file system to fill the virtual disk.
+set -e
+DISK=/dev/vda
+apk info -e sfdisk >/dev/null 2>&1 || apk add sfdisk
+apk info -e e2fsprogs-extra >/dev/null 2>&1 || apk add e2fsprogs-extra
+echo ", +" | sfdisk --no-reread -N 2 "$DISK" || true
+partx -u "$DISK" 2>/dev/null || true
+resize2fs ${DISK}2
+df -h /
