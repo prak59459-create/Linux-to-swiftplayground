@@ -191,6 +191,7 @@ public struct List<Sel: Hashable, Content: View>: View {
     public var body: Never { fatalError() }
 }
 extension List where Sel == Never {
+    public init(@ViewBuilder content: () -> Content) {}
     public init<Data: RandomAccessCollection, RowContent: View>(_ data: Data, @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent)
         where Content == ForEach<Data, Data.Element.ID, RowContent>, Data.Element: Identifiable {}
 }
@@ -208,6 +209,11 @@ extension Section {
 }
 extension Section where Footer == EmptyView {
     public init(@ViewBuilder content: () -> Content, @ViewBuilder header: () -> Parent) {}
+}
+public struct GeometryProxy { public var size: CGSize { return .zero } }
+public struct GeometryReader<C: View>: View {
+    public init(@ViewBuilder content: @escaping (GeometryProxy) -> C) {}
+    public var body: Never { fatalError() }
 }
 public struct Form<C: View>: View { public init(@ViewBuilder content: () -> C) {}; public var body: Never { fatalError() } }
 public struct Picker<L: View, Sel: Hashable, C: View>: View { public var body: Never { fatalError() } }
@@ -302,6 +308,8 @@ extension View {
     public func navigationBarTitleDisplayMode(_ m: NavigationBarItem.TitleDisplayMode) -> Modified<Self> { Modified() }
     public func toolbar<C: ToolbarContent>(@ToolbarContentBuilder content: () -> C) -> Modified<Self> { Modified() }
     public func sheet<C: View>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil, @ViewBuilder content: @escaping () -> C) -> Modified<Self> { Modified() }
+    public func sheet<Item: Identifiable, C: View>(item: Binding<Item?>, onDismiss: (() -> Void)? = nil, @ViewBuilder content: @escaping (Item) -> C) -> Modified<Self> { Modified() }
+    public func disabled(_ d: Bool) -> Modified<Self> { Modified() }
     public func alert<S: StringProtocol, A: View, M: View>(_ title: S, isPresented: Binding<Bool>, @ViewBuilder actions: () -> A, @ViewBuilder message: () -> M) -> Modified<Self> { Modified() }
     public func confirmationDialog<S: StringProtocol, A: View>(_ title: S, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic, @ViewBuilder actions: () -> A) -> Modified<Self> { Modified() }
     public func fileImporter(isPresented: Binding<Bool>, allowedContentTypes: [UTType], allowsMultipleSelection: Bool, onCompletion: @escaping (Result<[URL], Error>) -> Void) -> Modified<Self> { Modified() }

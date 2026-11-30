@@ -33,6 +33,15 @@ public final class BootManager {
     var initrdHandle: UInt64 = 0
     var initrdBytes: [UInt8] = []
     public var timeoutSeconds = 3
+    /// Boot option chosen in the host user interface (set on the emulator thread).
+    public var hostChoice: Int? = nil
+    /// The host user interface asked to stop the countdown and show the menu.
+    public var hostOpenMenu = false
+
+    /// Tell the host UI which options exist and whether the firmware is waiting for a choice.
+    func report(active: Bool) {
+        fw.onBootStatus?(options.map { $0.title }, selection, active)
+    }
 
     init(firmware: UEFIFirmware) {
         fw = firmware
@@ -143,10 +152,28 @@ public final class BootManager {
             state = .menu
             menuDirty = true
         }
+        report(active: true)
     }
 
     /// Called every time the CPU reaches the boot manager gate.
     func step(_ h: Hart) {
+        if let c = hostChoice {
+            hostChoice = nil
+            if c >= 0 && c < options.count {
+                if case .countdown = state { out("\r\u{1B}[K") }
+                selection = c
+                boot(h, c)
+                return
+            }
+        }
+        if hostOpenMenu {
+            hostOpenMenu = false
+            if case .countdown = state {
+                state = .menu
+                menuDirty = true
+                out("\n")
+            }
+        }
         switch state {
         case .booting:
             // Should not happen: an image returned without going through imageReturned.
@@ -197,6 +224,7 @@ public final class BootManager {
     }
 
     func drawMenu() {
+        report(active: true)
         var s = "\u{1B}[0m\u{1B}[2J\u{1B}[H"
         s += "\u{1B}[1;37;44m  SwiftVM UEFI Boot Manager                                                    \u{1B}[0m\n\n"
         for (i, o) in options.enumerated() {
@@ -231,10 +259,12 @@ public final class BootManager {
         let opt = options[index]
         switch opt.kind {
         case .reboot:
+            report(active: false)
             fw.machine?.requestReboot()
             fw.machine?.requestIdle(ms: 10)
             return
         case .powerOff:
+            report(active: false)
             fw.machine?.requestPowerOff()
             fw.machine?.requestIdle(ms: 10)
             return
@@ -263,6 +293,7 @@ public final class BootManager {
     func launch(_ h: Hart, _ handle: UInt64, title: String) {
         out("\u{1B}[0m\nBooting \(title)...\n")
         state = .booting
+        report(active: false)
         h.x[2] = fw.firmwareStackTop
         _ = fw.startImage(h, handle: handle, returnPC: fw.bootManagerGate)
     }

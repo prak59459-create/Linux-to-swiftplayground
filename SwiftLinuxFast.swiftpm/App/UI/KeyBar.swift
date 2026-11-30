@@ -44,6 +44,7 @@ struct BarKey: View {
 struct KeyBar: View {
     @ObservedObject var session: VMSession
     @Binding var fontSize: Double
+    @Binding var showPad: Bool
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -52,6 +53,12 @@ struct KeyBar: View {
                     BarKey(title: "キーボード", system: "keyboard") {
                         NotificationCenter.default.post(name: .swiftLinuxToggleKeyboard, object: session.id)
                     }
+                    BarKey(title: "操作パッド", system: "dpad", highlighted: showPad) { showPad.toggle() }
+                    BarKey(title: "Enter", system: "return") { session.padKey(.enter, display: false) }
+                    BarKey(title: "1文字削除", system: "delete.left") { session.padKey(.backspace, display: false) }
+                    BarKey(title: "スペース", system: "space") { session.padKey(.space, display: false) }
+                }
+                Group {
                     BarKey(title: "esc") { session.sendSpecial(.escape) }
                     BarKey(title: "tab") { session.sendSpecial(.tab) }
                     BarKey(title: "ctrl", highlighted: session.ctrlLatched) { session.ctrlLatched.toggle() }

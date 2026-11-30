@@ -102,6 +102,9 @@ public final class UEFIFirmware: FirmwareHost {
     var initrdData: [UInt8]? = nil
 
     public var onLog: ((String) -> Void)?
+    /// Boot menu state for the host UI: (option titles, selected index, waiting for a choice).
+    /// Called on the emulator thread.
+    public var onBootStatus: (([String], Int, Bool) -> Void)?
 
     public init(nvramPath: String?) {
         variables = EFIVariableStore(path: nvramPath)

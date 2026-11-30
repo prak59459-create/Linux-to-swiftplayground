@@ -24,6 +24,14 @@ final class VMSession: ObservableObject {
     @Published var ctrlLatched = false
     /// Next typed character is sent with Alt/Meta (ESC prefix).
     @Published var altLatched = false
+    /// UEFI boot options while the firmware waits for a choice (tap to boot).
+    @Published private(set) var bootOptions: [String] = []
+    @Published private(set) var bootSelection = 0
+    @Published private(set) var firmwareMenuActive = false
+    /// A word tapped in the terminal (drives the action menu).
+    @Published var tappedWord: TappedWord? = nil
+    /// A full-screen program (editor, pager...) is using the terminal.
+    @Published private(set) var fullScreenApp = false
 
     let terminal = TerminalEmulator(cols: 80, rows: 25)
     private(set) var machine: Machine?
@@ -100,12 +108,23 @@ final class VMSession: ObservableObject {
         }
         let m = try Machine(config: mc)
         if config.boot == .uefi {
-            m.firmware = UEFIFirmware(nvramPath: nvram)
+            let fw = UEFIFirmware(nvramPath: nvram)
+            fw.onBootStatus = { [weak self] titles, selection, active in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.bootOptions = titles
+                    self.bootSelection = selection
+                    self.firmwareMenuActive = active
+                }
+            }
+            m.firmware = fw
         }
         m.onConsoleOutput = { [weak self] bytes in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.terminal.feed(bytes)
+                let alt = self.terminal.usingAltScreen
+                if alt != self.fullScreenApp { self.fullScreenApp = alt }
                 self.onTerminalUpdate?()
             }
         }
@@ -141,6 +160,10 @@ final class VMSession: ObservableObject {
     private func cleanup() {
         statsTimer?.invalidate()
         statsTimer = nil
+        firmwareMenuActive = false
+        bootOptions = []
+        tappedWord = nil
+        fullScreenApp = false
         machine = nil
         state = .stopped
         mips = 0
@@ -170,6 +193,144 @@ final class VMSession: ObservableObject {
 
     func resume() {
         machine?.resume()
+    }
+
+    // MARK: - Tap-only helpers
+
+    /// Run a shell command (or just type it when `enter` is false).
+    func run(_ command: String, enter: Bool = true) {
+        ctrlLatched = false
+        altLatched = false
+        var bytes = Array(command.utf8)
+        if enter { bytes.append(0x0D) }
+        send(bytes)
+    }
+
+    /// Boot the n-th UEFI boot option (from the on-screen boot menu).
+    func chooseBootOption(_ index: Int) {
+        guard let m = machine else { return }
+        firmwareMenuActive = false
+        m.post { [weak m] in
+            (m?.firmware as? UEFIFirmware)?.bootManager?.hostChoice = index
+        }
+    }
+
+    /// Stop the boot countdown and show the firmware's own menu.
+    func openFirmwareMenu() {
+        guard let m = machine else { return }
+        m.post { [weak m] in
+            (m?.firmware as? UEFIFirmware)?.bootManager?.hostOpenMenu = true
+        }
+    }
+
+    /// Keys of the on-screen control pad.
+    enum PadKey: Equatable {
+        case up, down, left, right, enter, escape, tab, space, backspace
+        case pageUp, pageDown, home, end, ctrlC, ctrlD
+        case char(Character)
+    }
+
+    /// Press a control-pad key on the terminal, or on the graphical display
+    /// when `display` is true and the guest has a keyboard driver.
+    func padKey(_ k: PadKey, display: Bool) {
+        if display && displayKeyboardReady {
+            switch k {
+            case .up: tapDisplayKey(103)
+            case .down: tapDisplayKey(108)
+            case .left: tapDisplayKey(105)
+            case .right: tapDisplayKey(106)
+            case .enter: tapDisplayKey(28)
+            case .escape: tapDisplayKey(1)
+            case .tab: tapDisplayKey(15)
+            case .space: tapDisplayKey(57)
+            case .backspace: tapDisplayKey(14)
+            case .pageUp: tapDisplayKey(104)
+            case .pageDown: tapDisplayKey(109)
+            case .home: tapDisplayKey(102)
+            case .end: tapDisplayKey(107)
+            case .ctrlC: tapDisplayKey(46, ctrl: true)
+            case .ctrlD: tapDisplayKey(32, ctrl: true)
+            case .char(let c): displayType(String(c))
+            }
+            return
+        }
+        switch k {
+        case .up: sendSpecial(.up)
+        case .down: sendSpecial(.down)
+        case .left: sendSpecial(.left)
+        case .right: sendSpecial(.right)
+        case .enter: send([0x0D])
+        case .escape: sendSpecial(.escape)
+        case .tab: sendSpecial(.tab)
+        case .space: type(" ")
+        case .backspace: send([0x7F])
+        case .pageUp: sendSpecial(.pageUp)
+        case .pageDown: sendSpecial(.pageDown)
+        case .home: sendSpecial(.home)
+        case .end: sendSpecial(.end)
+        case .ctrlC: send([0x03])
+        case .ctrlD: send([0x04])
+        case .char(let c): type(String(c))
+        }
+    }
+
+    private func tapDisplayKey(_ code: UInt16, ctrl: Bool = false) {
+        if ctrl { displayKey(KeyCodes.leftCtrl, down: true) }
+        displayKey(code, down: true)
+        displayKey(code, down: false)
+        if ctrl { displayKey(KeyCodes.leftCtrl, down: false) }
+    }
+
+    /// A tap on the terminal at a cell; `back` is how many lines the view is
+    /// scrolled into the history. Full-screen programs that asked for the mouse
+    /// get a click; otherwise the tapped word is offered with actions.
+    func terminalTapped(col: Int, row: Int, back: Int) {
+        guard isRunning, !firmwareMenuActive else { return }
+        let t = terminal
+        if back == 0, let press = t.mouseEvent(.left, col: col, row: row, press: true) {
+            var bytes = press
+            if let release = t.mouseEvent(.left, col: col, row: row, press: false) { bytes += release }
+            send(bytes)
+            return
+        }
+        if back == 0 && t.usingAltScreen { return }
+        guard let cells = t.visibleRow(row, back: back) else { return }
+        tappedWord = TerminalTap.word(in: cells, col: col)
+    }
+
+    /// A vertical swipe over the terminal (`lines` > 0: finger moved down).
+    /// Full-screen programs get mouse wheel events or arrow keys; returns false
+    /// when the view should scroll its own history instead.
+    func terminalScrolled(lines: Int, col: Int, row: Int) -> Bool {
+        let t = terminal
+        if lines == 0 { return t.usingAltScreen || t.mouseMode != .none }
+        let count = min(abs(lines), 10)
+        if t.mouseMode != .none {
+            let button: TerminalEmulator.MouseButton = lines > 0 ? .wheelUp : .wheelDown
+            var bytes = [UInt8]()
+            for _ in 0..<count {
+                if let e = t.mouseEvent(button, col: col, row: row, press: true) { bytes += e }
+            }
+            if !bytes.isEmpty { send(bytes) }
+            return true
+        }
+        if t.usingAltScreen {
+            for _ in 0..<count { sendSpecial(lines > 0 ? .up : .down) }
+            return true
+        }
+        return false
+    }
+
+    /// Tell the shell the current terminal size.
+    func fitTerminal() {
+        run("stty cols \(terminal.cols) rows \(terminal.rows)")
+    }
+
+    /// Run one of the suggested actions for a tapped word.
+    func perform(_ action: TappedWord.Action) {
+        tappedWord = nil
+        if action.hostURL != nil { return }
+        run(action.command, enter: action.run)
     }
 
     // MARK: - Console input

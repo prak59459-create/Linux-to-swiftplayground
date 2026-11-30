@@ -113,7 +113,20 @@ public protocol UIKeyInput: UITextInputTraits {
     func deleteBackward()
 }
 
+open class UIBarButtonItemGroup: NSObject {}
+open class UITextInputAssistantItem: NSObject {
+    open var leadingBarButtonGroups: [UIBarButtonItemGroup] = []
+    open var trailingBarButtonGroups: [UIBarButtonItemGroup] = []
+}
+open class UIApplication: NSObject {
+    public static let shared = UIApplication()
+    public struct OpenExternalURLOptionsKey: Hashable { public init(_ s: String) {} }
+    open func open(_ url: URL, options: [OpenExternalURLOptionsKey: Any] = [:], completionHandler: ((Bool) -> Void)? = nil) {}
+}
 open class UIResponder: NSObject {
+    open var inputView: UIView? { return nil }
+    open var inputAssistantItem: UITextInputAssistantItem { return UITextInputAssistantItem() }
+    open func reloadInputViews() {}
     open var canBecomeFirstResponder: Bool { return false }
     open var isFirstResponder: Bool { return false }
     @discardableResult open func becomeFirstResponder() -> Bool { return true }

@@ -30,24 +30,120 @@ if args.first == "apptest" {
     let session = store.session(for: id)
     let deadline = Date().addingTimeInterval(Double(args.count > 3 ? args[3] : "240")!)
     var typed = false
+    var bootChosen = false
+    var step = 0
+    func fail(_ why: String) -> Never {
+        print(session.terminal.text())
+        print("apptest: FAIL (\(why))")
+        exit(1)
+    }
+    /// Find a word on screen and tap it like a finger would.
+    func tap(_ word: String) -> Bool {
+        let t = session.terminal
+        for (y, row) in t.screen.enumerated() {
+            let line = TerminalTap.text(row[0..<row.count])
+            guard let r = line.range(of: " " + word, options: .backwards) else { continue }
+            let col = line.distance(from: line.startIndex, to: r.lowerBound) + 1
+            session.terminalTapped(col: col, row: y, back: 0)
+            return true
+        }
+        return false
+    }
     while Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let text = session.terminal.text()
+        if !bootChosen && session.firmwareMenuActive && !session.bootOptions.isEmpty {
+            bootChosen = true
+            print("boot menu:", session.bootOptions, "selected", session.bootSelection)
+            session.chooseBootOption(session.bootSelection)
+        }
         if !typed && text.contains("root@swiftlinux") {
             typed = true
             session.type("echo APP-OK $((6*7)); uname -m\n")
         }
-        if typed && text.contains("APP-OK 42") {
+        if typed && step == 0 && text.contains("APP-OK 42") {
             print(text.split(separator: "\n").suffix(4).joined(separator: "\n"))
+            if !bootChosen { fail("boot menu was not offered") }
+            step = 1
+            session.run("cd / && ls -la")
+        } else if step == 1 && text.contains(" etc") && text.hasSuffix("/#") {
+            if !tap("etc") { fail("etc not on screen") }
+            guard let w = session.tappedWord, w.text == "etc", w.kind == .directory else {
+                fail("tapped word: \(String(describing: session.tappedWord))")
+            }
+            print("tapped:", w.text, w.kind, w.actions.map { $0.title })
+            session.perform(w.actions[0])
+            step = 2
+        } else if step == 2 && text.contains("root@swiftlinux:/etc#") {
+            if session.tappedWord != nil { fail("action card still shown") }
+            session.run("htop")
+            step = 3
+        } else if step == 3 && session.fullScreenApp && session.terminal.mouseMode != .none {
+            print("htop: full screen, mouse mode", session.terminal.mouseMode, "sgr", session.terminal.sgrMouse)
+            session.terminalTapped(col: 5, row: 5, back: 0)
+            if session.tappedWord != nil { fail("word action inside a full-screen program") }
+            session.padKey(.char("q"), display: false)
+            step = 4
+        } else if step == 4 && !session.fullScreenApp && session.terminal.mouseMode == .none {
             print("apptest: PASS (state \(session.state), \(String(format: "%.0f", session.mips)) MIPS)")
             session.powerOff()
             RunLoop.main.run(until: Date().addingTimeInterval(1))
             exit(0)
         }
     }
+    print("stopped at step", step)
     print(session.terminal.text())
     print("apptest: FAIL")
     exit(1)
+}
+if args.first == "taptest" {
+    // Unit checks for tapping on terminal text and mouse reports.
+    var failures = 0
+    func check(_ ok: Bool, _ what: String) {
+        print(ok ? "ok  " : "FAIL", what)
+        if !ok { failures += 1 }
+    }
+    let t = TerminalEmulator(cols: 80, rows: 10)
+    t.feed(Array("total 8\r\n".utf8))
+    t.feed(Array("drwxr-xr-x    2 root     root          4096 Nov 30 16:45 \u{1B}[1;34mbin\u{1B}[0m\r\n".utf8))
+    t.feed(Array("lrwxrwxrwx    1 root     root            12 Nov 30 16:45 \u{1B}[1;36msh\u{1B}[0m -> /bin/busybox\r\n".utf8))
+    t.feed(Array("-rwxr-xr-x    1 root     root           120 Nov 30 16:45 \u{1B}[1;32mrun.sh\u{1B}[0m\r\n".utf8))
+    t.feed(Array("-rw-r--r--    1 root     root           120 Nov 30 16:45 notes.txt\r\n".utf8))
+    t.feed(Array("\u{1B}[1;32mroot@swiftlinux\u{1B}[0m:\u{1B}[1;34m~\u{1B}[0m# see https://alpinelinux.org/. \u{1B}[1;34mdocs\u{1B}[0m  tool*  'my file'\r\n".utf8))
+    func wordAt(_ row: Int, _ needle: String) -> TappedWord? {
+        let line = TerminalTap.text(t.screen[row][0..<t.cols])
+        guard let r = line.range(of: needle) else { return nil }
+        return TerminalTap.word(in: t.screen[row], col: line.distance(from: line.startIndex, to: r.lowerBound))
+    }
+    check(wordAt(1, "bin")?.kind == .directory && wordAt(1, "bin")?.text == "bin", "ls -l directory")
+    check(wordAt(1, "root") == nil, "ls -l owner column is ignored")
+    check(wordAt(2, "sh ")?.kind == .link, "ls -l symlink")
+    check(wordAt(2, "/bin/busybox")?.text == "/bin/busybox", "symlink target")
+    check(wordAt(3, "run.sh")?.kind == .executable, "ls -l executable")
+    check(wordAt(4, "notes.txt")?.kind == .other, "ls -l plain file")
+    check(wordAt(5, "root@") == nil, "prompt is ignored")
+    let url = wordAt(5, "https")
+    check(url?.kind == .url && url?.text == "https://alpinelinux.org/", "web address: \(url?.text ?? "nil")")
+    check(url?.actions.first?.hostURL != nil, "web address opens on the iPad")
+    check(wordAt(5, "docs")?.kind == .directory, "coloured directory name")
+    let tool = wordAt(5, "tool")
+    check(tool?.kind == .executable && tool?.text == "tool", "ls -F executable marker")
+    check(wordAt(5, "file'")?.text == "file", "quotes are stripped")
+    check(TerminalTap.word(in: t.screen[0], col: 60) == nil, "blank space")
+    check(TappedWord(text: "my dir", kind: .directory).actions[0].command == "cd 'my dir' && ls -la", "shell quoting")
+    // Mouse reports
+    check(t.mouseEvent(.left, col: 1, row: 1, press: true) == nil, "no mouse report unless requested")
+    t.feed(Array("\u{1B}[?1000h".utf8))
+    check(t.mouseEvent(.left, col: 0, row: 0, press: true) == [0x1B, 0x5B, 0x4D, 32, 33, 33], "X10 encoding press")
+    check(t.mouseEvent(.left, col: 4, row: 2, press: false) == [0x1B, 0x5B, 0x4D, 35, 37, 35], "X10 encoding release")
+    t.feed(Array("\u{1B}[?1006h".utf8))
+    check(t.mouseEvent(.left, col: 9, row: 4, press: true).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<0;10;5M", "SGR press")
+    check(t.mouseEvent(.left, col: 9, row: 4, press: false).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<0;10;5m", "SGR release")
+    check(t.mouseEvent(.wheelUp, col: 0, row: 0, press: true).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<64;1;1M", "SGR wheel")
+    t.feed(Array("\u{1B}[?1000l\u{1B}[?1006l".utf8))
+    check(t.mouseMode == .none && !t.sgrMouse, "mouse reports switched off")
+    print(failures == 0 ? "taptest: PASS" : "taptest: FAIL (\(failures))")
+    exit(failures == 0 ? 0 : 1)
 }
 if args.first == "termtest" {
     let t = TerminalEmulator(cols: 20, rows: 5)
