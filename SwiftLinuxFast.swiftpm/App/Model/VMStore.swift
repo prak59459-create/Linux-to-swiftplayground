@@ -99,8 +99,12 @@ final class VMStore: ObservableObject {
 
     // MARK: - Resources
 
+    /// Test hook: explicit path of the bundled image.
+    static var resourceOverride: String? = nil
+
     /// Locate a bundled resource (works for SwiftPM resource bundles and the main bundle).
     static func bundledResource(_ name: String, _ ext: String) -> URL? {
+        if let o = resourceOverride { return URL(fileURLWithPath: o) }
         var bundles = [Bundle.main] + Bundle.allBundles + Bundle.allFrameworks
         if let resURL = Bundle.main.resourceURL,
            let items = try? FileManager.default.contentsOfDirectory(at: resURL, includingPropertiesForKeys: nil) {

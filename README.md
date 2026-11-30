@@ -143,6 +143,8 @@ swift build -c release
 - `scripts/build-alpine-image.sh` — カーネルと Alpine から同梱ディスクを作る（エミュレータ自身でパッケージを導入）
 - `scripts/make-fast-variant.sh` — `SwiftLinuxFast.swiftpm` を生成
 - `Tools/uicheck/check.sh` — iOS 用 UI コードを Linux 上でスタブに対して型チェック
+- `swift build && .build/debug/rvemu apptest /tmp/docs SwiftLinux.swiftpm/Resources/alpine.svmz` —
+  アプリのモデル層（VM 作成 → UEFI 起動 → ターミナルでコマンド実行）を最適化なしビルドで通しテスト
 
 ## 同梱バイナリについて
 

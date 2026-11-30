@@ -1,5 +1,6 @@
 import Foundation
 import VMCore
+@testable import AppModel
 
 setvbuf(stdout, nil, _IONBF, 0)
 var args = Array(CommandLine.arguments.dropFirst())
@@ -8,6 +9,45 @@ if args.first == "unpack" {
     try SVMZ.unpack(from: args[1], to: args[2]) { p in fputs(String(format: "\r%.0f%%", p * 100), stderr) }
     fputs(String(format: "\nunpacked in %.1fs\n", Date().timeIntervalSince(t0)), stderr)
     exit(0)
+}
+if args.first == "apptest" {
+    // End-to-end test of the app model: create the bundled VM, boot it, type a command.
+    let docs = URL(fileURLWithPath: args[1])
+    try? FileManager.default.removeItem(at: docs)
+    try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+    let store = VMStore(documents: docs)
+    var created: UUID? = nil
+    VMStore.resourceOverride = args[2]
+    store.createBundledAlpine(name: "Test Alpine") { id in created = id }
+    let t0 = Date()
+    while created == nil && Date().timeIntervalSince(t0) < 120 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        if let e = store.errorMessage { print("error:", e); exit(1) }
+    }
+    guard let id = created else { print("create timed out"); exit(1) }
+    print("created VM", id, "disks:", store.config(id)?.disks.map { $0.fileName } ?? [])
+    store.start(id)
+    let session = store.session(for: id)
+    let deadline = Date().addingTimeInterval(Double(args.count > 3 ? args[3] : "240")!)
+    var typed = false
+    while Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let text = session.terminal.text()
+        if !typed && text.contains("root@swiftlinux") {
+            typed = true
+            session.type("echo APP-OK $((6*7)); uname -m\n")
+        }
+        if typed && text.contains("APP-OK 42") {
+            print(text.split(separator: "\n").suffix(4).joined(separator: "\n"))
+            print("apptest: PASS (state \(session.state), \(String(format: "%.0f", session.mips)) MIPS)")
+            session.powerOff()
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            exit(0)
+        }
+    }
+    print(session.terminal.text())
+    print("apptest: FAIL")
+    exit(1)
 }
 if args.first == "termtest" {
     let t = TerminalEmulator(cols: 20, rows: 5)
