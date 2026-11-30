@@ -1,0 +1,26 @@
+#!/bin/sh
+# Install a small X11 desktop that runs on the SwiftVM framebuffer.
+set -e
+if [ ! -e /dev/fb0 ]; then
+  echo "No framebuffer found. Enable the display in the VM settings first." >&2
+  exit 1
+fi
+apk add xorg-server xf86-video-fbdev xf86-input-libinput xinit xterm twm xsetroot font-dejavu setxkbmap
+mkdir -p /etc/X11/xorg.conf.d
+cat > /etc/X11/xorg.conf.d/10-swiftvm.conf <<'XEOF'
+Section "Device"
+    Identifier "fb"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb0"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+EndSection
+XEOF
+cat > /root/.xinitrc <<'XEOF'
+xsetroot -solid "#2d5f8b" 2>/dev/null
+xterm -geometry 100x30+20+20 &
+exec twm
+XEOF
+echo
+echo "Desktop installed. Run 'startx' on the graphical console (Display tab)."

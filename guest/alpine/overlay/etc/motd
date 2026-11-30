@@ -1,0 +1,11 @@
+
+  SwiftLinux - Alpine Linux on a RISC-V machine written in Swift
+
+  * Install software:        apk add <package>      (search: apk search <name>)
+  * Files shared with iPad:  /mnt/host               (choose the folder in the VM settings)
+  * Desktop (GUI):           setup-desktop           (needs the display enabled)
+  * Grow the root disk:      resize-rootfs
+  * Power off / reboot:      poweroff / reboot
+
+  ようこそ！ apk add でパッケージを追加できます。/mnt/host は iPad と共有されています。
+
