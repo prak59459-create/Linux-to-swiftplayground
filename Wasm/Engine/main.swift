@@ -145,7 +145,7 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
             bytes.withUnsafeBufferPointer { hostConsole($0.baseAddress!, Int32($0.count)) }
         }
         m.onLog = { s in log(s) }
-        if let t = cfg.jitThreshold, t > 0 { Hart.jitThreshold = UInt32(min(t, 1 << 20)) }
+        if let t = cfg.jitThreshold, t > 0 { m.hart.jitThreshold = UInt32(min(t, 1 << 20)) }
         if cfg.jit ?? true {
             m.hart.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
         }

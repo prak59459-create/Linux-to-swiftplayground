@@ -45,6 +45,8 @@ public final class Hart {
     public var jitInstall: ((UnsafeRawPointer, Int, Int) -> UInt32)? {
         didSet { storeCheckMask = codeBit | (jitInstall != nil ? Hart.jitBit : 0) }
     }
+    /// Entry points run this many times before they are translated.
+    public var jitThreshold: UInt32 = Hart.defaultJITThreshold
     /// Bits of `Bus.codeFlags` that make this hart's stores take the slow path.
     var storeCheckMask: UInt8
     /// `Bus.codeFlags` bit for pages with translated code (JIT builds; they

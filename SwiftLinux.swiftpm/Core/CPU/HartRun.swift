@@ -100,9 +100,9 @@ extension Hart {
                         continue run
                     }
                     // Left before its first instruction (TLB miss): interpret it.
-                } else if v < Hart.jitThreshold {
+                } else if v < jitThreshold {
                     jt[ji] = v &+ 1
-                } else if v == Hart.jitThreshold {
+                } else if v == jitThreshold {
                     queueBlock(page, ji)
                     continue run
                 }
@@ -995,10 +995,10 @@ extension Hart {
         setFSDirty()
     }
 
-    /// Entry points run this many times before they are translated. Compiling
-    /// costs the host far more than running a block a few hundred times in
-    /// the interpreter, so only really hot code is translated.
-    nonisolated(unsafe) public static var jitThreshold: UInt32 = 1000
+    /// Default for `jitThreshold`. Compiling costs the host far more than
+    /// running a block a few hundred times in the interpreter, so only really
+    /// hot code is translated.
+    public static let defaultJITThreshold: UInt32 = 1000
     #if JITPROFILE
     nonisolated(unsafe) public static var profile = [UInt64](repeating: 0, count: 512)
     #endif
