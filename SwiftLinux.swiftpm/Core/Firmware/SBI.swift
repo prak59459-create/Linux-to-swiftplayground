@@ -59,7 +59,7 @@ public final class SBI {
         for t in targets {
             if t === hart {
                 if (bits & Hart.reqFlushTLB) != 0 { hart.flushTLB() }
-                if (bits & Hart.reqFenceI) != 0 { hart.flushDecodedCode() }
+                if (bits & Hart.reqFenceI) != 0 { hart.fenceI() }
             } else if t.runState == HartRunState.started {
                 waits.append((t, t.requestRemote(bits)))
             }

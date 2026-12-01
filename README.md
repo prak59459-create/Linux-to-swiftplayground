@@ -28,7 +28,9 @@ GUI デスクトップを動かしたりできます。
 ## できること
 
 - **本物の Linux** が動きます（同梱: Linux 6.18 LTS + Alpine Linux 3.24）。`apk add` で何でも追加できます。
-- **マルチコア**: 仮想 CPU を 1〜8 コアにでき、iPad の複数のコアで並列に動きます。
+- **JIT で高速**: RISC-V の命令を WebAssembly に変換し、iPad の WebKit にネイティブコードへコンパイルさせて実行します
+  （下の「速度の目安」）。
+- **マルチコア**: ネイティブエンジンでは仮想 CPU を 1〜8 コアにでき、iPad の複数のコアで並列に動きます。
 - **自作 UEFI**: Swift で実装した UEFI 2.10 ファームウェア。GPT/MBR/El Torito(ISO)、FAT、GOP、
   ブートマネージャ（起動直後に `Esc` でメニュー）、UEFI 変数（NVRAM、`efibootmgr` 対応）、
   ランタイムサービス（時計・変数・リセット）を備え、GRUB や Linux の EFI スタブをそのまま起動できます。
@@ -64,30 +66,43 @@ GUI デスクトップを動かしたりできます。
 
 | パッケージ | 内容 |
 |---|---|
-| `SwiftLinux.swiftpm` | 追加のコンパイラフラグなし。Swift Playgrounds で確実に開けます。Swift Playgrounds は最適化なしでビルドするため速度は控えめです。 |
-| `SwiftLinuxFast.swiftpm` | 同じソースを `-Ounchecked` 最適化でビルドする版。数倍〜10 倍程度高速です。Swift Playgrounds のバージョンによっては `unsafeFlags` を受け付けず開けない可能性があります。その場合は通常版を使うか、Mac の Xcode で開いてください。 |
+| `SwiftLinux.swiftpm` | 追加のコンパイラフラグなし。Swift Playgrounds で確実に開けます。Swift Playgrounds は最適化なしでビルドしますが、既定の JIT エンジンは最適化済みの WebAssembly なので高速です（ネイティブエンジンを選ぶと低速）。 |
+| `SwiftLinuxFast.swiftpm` | 同じソースを `-Ounchecked` 最適化でビルドする版。ネイティブエンジン（マルチコア・ファイル共有）も高速になります。Swift Playgrounds のバージョンによっては `unsafeFlags` を受け付けず開けない可能性があります。その場合は通常版を使うか、Mac の Xcode で開いてください。 |
 
 2 つは別アプリ（別のバンドル ID）としてインストールされ、仮想マシンのデータも別々です。
 
-### 速度の目安
+### 速度の目安（JIT エンジン）
 
-Linux 上で計測した値（x86-64 Xeon 2.1GHz × 4 コア、参考値）です。iPad では機種によって変わります。
-ゲスト内ベンチマーク（`Tools/bench`）の 1 回分の時間と、そのときの命令実行速度です。
+iPadOS ではアプリ自身が機械語を生成して実行すること（JIT）はできませんが、**WebKit（WKWebView）は
+JIT を使えます**。SwiftLinux はエミュレータを WebAssembly にコンパイルしたもの（`Resources/engine.svmz`）を
+見えない WKWebView の中で動かし、さらに実行中の RISC-V の命令列を **WebAssembly に変換（JIT）** して
+WebKit にネイティブコードへコンパイルさせます。仮想マシンは既定でこの **JIT エンジン** で動きます。
 
-| ビルド | 1 コア | 4 コア（4 本並列の合計） |
+Linux 上で計測した値（x86-64 Xeon 2.1GHz、参考値）。ゲスト内ベンチマーク（`Tools/bench`）1 回分の時間です。
+JIT エンジンは iPad の WKWebView と同じ系統の JavaScriptCore（WebKitGTK 2.52 の `jsc`）で計測しました。
+
+| エンジン | ベンチマーク | 起動（カーネル→ベンチ開始） |
 |---|---|---|
-| 最適化なし（通常版） | 約 40 MIPS（22 秒） | 約 150〜200 MIPS |
-| `-Ounchecked`（高速版） | 約 350〜500 MIPS（2.4 秒） | 約 1,300 MIPS |
+| ネイティブ・最適化なし（通常版のネイティブエンジン） | 16.9 秒 | 7.5 秒 |
+| ネイティブ・`-Ounchecked`（高速版のネイティブエンジン） | 2.0〜2.4 秒 | 2.3 秒 |
+| **JIT エンジン**（通常版・高速版とも） | **2.0〜2.2 秒** | 2.4 秒 |
 
-- **CPU の数**は仮想マシンの設定（⚙︎ →「CPU」）で 1〜8 コアから選べます。新しい仮想マシンは
-  iPad のコア数の半分（最大 4）になります。複数のプログラムが同時に動く処理（ビルド、サーバー、
-  パッケージのインストールなど）が速くなります。1 つのプログラム単体の速さは変わりません。
-- 高速版は命令を 1 度だけ解読して覚えておく方式（デコード済み命令キャッシュ）で動き、
-  従来の方式より 1 コアあたり約 2.3 倍速くなっています（ベンチマーク 5.6 秒 → 2.4 秒）。
-  iPad のコアはこの計測に使った PC より速いので、8 コアにすると合計 2,000 MIPS 以上が見込めます。
-- iPadOS ではアプリが実行中に機械語を生成して実行すること（JIT）も、仮想化機能も使えないため、
-  命令を 1 つずつ解釈する方式になります。そのため本物の CPU 並みの速さ（数千〜1 万 MIPS）にはなりません。
-  Debian などの大きなディストリのインストールや GUI デスクトップは時間がかかります。高速版をおすすめします。
+- JIT エンジンはあらかじめ最適化してビルドした WebAssembly なので、**通常版（`SwiftLinux.swiftpm`）でも
+  約 8 倍速く**なります。実行した命令の約 9 割が JIT で変換されたコードで動きます。
+- エンジンは仮想マシンの設定（⚙︎ →「エンジン」）で選べます。
+
+| エンジン | 内容 |
+|---|---|
+| 自動（JIT優先） | 既定。JIT エンジンで動かします |
+| JIT（高速・1コア） | 仮想 CPU は 1 コア。iPad とのファイル共有（9P）は使えません |
+| ネイティブ（マルチコア・共有フォルダ） | アプリに組み込んだエミュレータ。1〜8 コア、ファイル共有あり。高速版なら 4 コアで合計 約 1,300 MIPS |
+
+- JIT エンジンでもディスク・ネットワーク（NAT・ポート転送）・GUI 画面・起動メニューのタップ・
+  キーボード／タッチ操作はそのまま使えます。
+- **ロックダウンモード**では WebKit の WebAssembly が無効なので、JIT エンジンは使えません（メッセージが出ます）。
+  ネイティブを選んでください。
+- 初回の起動時に JIT エンジン（約 54MB）をキャッシュに展開します（数秒）。
+- マルチコアのネイティブエンジン（高速版）は複数のプログラムが同時に動く処理（ビルドなど）で有利です。
 
 ## 仮想マシンの操作
 
@@ -141,6 +156,17 @@ resize-rootfs                  # 仮想ディスクを大きくしたあとに�
   以後はそこから実行します（`Decoded.swift` / `HartRun.swift`）。分岐のない部分はスロットを一定の幅で
   たどるので（圧縮命令は別の処理に分けてある）、次の命令の位置がメモリの読み出しを待たずに決まります。ページへの書き込み（CPU のストア、DMA、
   ファームウェア）や FENCE.I で解読結果を捨てるので、自己書き換えコードも正しく動きます。
+- **JIT エンジン** (`Wasm/Engine`, `Core/CPU/JIT.swift`, `Resources/engine-*.js`, `App/Model/WebEngineCore.swift`,
+  `App/UI/JITEngine.swift`): エミュレータを Swift の WebAssembly SDK でビルドし、見えない WKWebView の
+  Web Worker で動かします。1,000 回以上実行された入口から、分岐の先まで含めた命令列（最大 160 命令、
+  ページ内の直接ジャンプは先までたどる）を WebAssembly の関数に変換します。ゲストのレジスタは
+  WebAssembly のローカル変数に置き、ロード／ストアはソフトウェア TLB を関数内で直接引き、
+  先頭へ戻る分岐はループにします。変換した関数は 32 個ずつ 1 つのモジュールにまとめて
+  WebKit にコンパイルさせ（モジュールごとの固定費が大きいため）、ジャンプキャッシュ付きの
+  ディスパッチャが関数から関数へ直接つなぎます。翻訳結果は物理ページごとに持ち、ページへの書き込みで破棄します。
+  ディスクなどのファイルは WASI の呼び出しを `swiftlinux:` スキームへの同期リクエストに変えてアプリが答え
+  （`EngineFileServer`、読み出しは 256KB 単位でキャッシュ）、ネットワークはアプリ側の NAT（`NATHost`）が
+  別スレッドで処理し、画面は変化した行だけを圧縮して送ります。
 - **マルチコア** (`Core/CPU/HartSMP.swift`): 仮想 CPU ごとにホストのスレッドで並列に実行します。
   AMO と LR/SC はホストの CAS（比較交換）で原子的に実行し、FENCE はメモリバリアに対応させています。
   SBI の IPI・リモートフェンス（相手の CPU が処理を終えるまで待つ）・HSM（CPU の起動停止）を実装し、
@@ -180,11 +206,22 @@ swift build -c release
   アプリのモデル層（VM 作成 → 起動メニューをタップ → ターミナルでコマンド実行 → `ls` の結果のフォルダを
   タップして移動 → `htop` でマウス対応を確認）を通しテスト
 - `.build/debug/rvemu taptest` — 単語タップの判定とマウス報告のエンコードの単体テスト
+- `scripts/build-wasm-engine.sh` — JIT エンジン（WebAssembly）をビルドして `Resources/engine.svmz` を作る
+  （Swift の WebAssembly SDK が必要）
+- `node Wasm/host/browser-test.cjs <rvemu> <engine.wasm> <disk.img>` — JIT エンジンのページを Chromium で
+  動かし、アプリ側（ファイル・ネットワーク）を `rvemu engineserver` / `rvemu natbridge` が担当して、
+  起動 → ログイン → コマンド → ゲストからホストへの HTTP 通信 → 電源オフまでを確認
+- `RVJIT=1 rvemu apptest ...` — アプリのモデル層の通しテストを JIT エンジン（Chromium 上）で実行
+- `jsc Wasm/host/jsc-run.js -- <engine.wasm> '<設定JSON>'` — JavaScriptCore で JIT エンジンを実行（速度計測）
 - `Tools/bench/run.sh <rvemu> <Image> <rootfs> [-smp 4]` — カーネルと initramfs を起動してゲスト内ベンチマーク
   （結果のチェックサム付き）とマルチコアのテスト（`rvsmp`: アトミック操作・ミューテックス・条件変数）を実行。
   `Tools/bench/compare.sh` で複数のエミュレータを複数回ずつ比較。`RVMIPS=1` で 1 秒ごとの MIPS を表示
 
 ## 同梱バイナリについて
+
+`Resources/engine.svmz` は このリポジトリのエミュレータ（`Wasm/Engine` + `Core`）を
+`scripts/build-wasm-engine.sh` で WebAssembly にビルドしたものです。Swift の標準ライブラリと
+Foundation（Apache-2.0）、ICU のデータ（Unicode License）を含みます。
 
 `Resources/alpine.svmz` には次のものが含まれます。
 

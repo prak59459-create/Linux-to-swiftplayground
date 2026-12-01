@@ -235,6 +235,11 @@ public func engineJitStat(_ i: Int32) -> Double {
     return Double(i == 0 ? h.jitEntries : h.jitInstructions)
 }
 
+#if JITPROFILE
+@_expose(wasm, "engine_profile")
+public func engineProfile(_ i: Int32) -> Double { return Double(Hart.profile[Int(i)]) }
+#endif
+
 /// Total instructions executed.
 @_expose(wasm, "engine_instructions")
 public func engineInstructions() -> Double {

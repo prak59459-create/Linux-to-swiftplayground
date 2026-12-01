@@ -152,7 +152,7 @@ extension Hart {
         guard let hp = bus.hostPointer(pa), bus.isWritableRAM(pa) else { return (nil, true) }
         let page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
         let ppn = ramPageNumber(page)
-        if ppn >= 0 && (bus.codeFlags[ppn] & codeBit) != 0 {
+        if ppn >= 0 && (bus.codeFlags[ppn] & storeCheckMask) != 0 {
             _ = storeToCodePage(page, ppn, Int(truncatingIfNeeded: pa & 0xFFF), size)
         }
         return (hp, true)

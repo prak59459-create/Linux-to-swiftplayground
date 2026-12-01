@@ -407,7 +407,7 @@ extension Hart {
             case 0x0F: // MISC-MEM
                 if f3 == 0 || f3 == 1 {
                     if smp { HostAtomic.fence() }
-                    if f3 == 1 { flushDecodedCode() }
+                    if f3 == 1 { fenceI() }
                     s.pointee.pc = pc &+ ilen        // FENCE / FENCE.I
                 } else if f3 == 2 && rd == 0 {
                     executeCBO(inst, raw, ilen)

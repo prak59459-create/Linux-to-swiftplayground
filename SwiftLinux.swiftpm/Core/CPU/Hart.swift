@@ -42,7 +42,17 @@ public final class Hart {
     /// Installs a WebAssembly module with translated blocks (bytes, length,
     /// number of functions "f0"...) and returns the function table index of
     /// the first, or 0 on failure. Set by the WebAssembly host to enable the JIT.
-    public var jitInstall: ((UnsafeRawPointer, Int, Int) -> UInt32)?
+    public var jitInstall: ((UnsafeRawPointer, Int, Int) -> UInt32)? {
+        didSet { storeCheckMask = codeBit | (jitInstall != nil ? Hart.jitBit : 0) }
+    }
+    /// Bits of `Bus.codeFlags` that make this hart's stores take the slow path.
+    var storeCheckMask: UInt8
+    /// `Bus.codeFlags` bit for pages with translated code (JIT builds; they
+    /// always have a single hart).
+    static let jitBit: UInt8 = 0x80
+    /// Per RAM page: JIT table (see `jitTable`), and code generation / epoch.
+    var jitTables: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
+    var jitGens: UnsafeMutablePointer<UInt32>?
     /// Translations waiting to be compiled together (see `queueBlock`).
     var jitPending: [PendingBlock] = []
     var jitPendingBytes = 0
@@ -100,6 +110,7 @@ public final class Hart {
         decoded = .allocate(capacity: Hart.decodedPageCount)
         decoded.initialize(repeating: DecodedPage(), count: Hart.decodedPageCount)
         codeBit = UInt8(truncatingIfNeeded: 1 << Int(hartID & 7))
+        storeCheckMask = codeBit
         s.pointee.mhartid = hartID
         reset(pc: 0x1000)
     }
@@ -455,8 +466,8 @@ public final class Hart {
             let page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
             var cacheable = true
             let ppn = ramPageNumber(page)
-            if ppn >= 0 && (bus.codeFlags[ppn] & codeBit) != 0 {
-                // The page holds decoded instructions of this hart.
+            if ppn >= 0 && (bus.codeFlags[ppn] & storeCheckMask) != 0 {
+                // The page holds decoded (or translated) instructions of this hart.
                 cacheable = storeToCodePage(page, ppn, Int(truncatingIfNeeded: pa & 0xFFF), size)
             }
             if cacheable {

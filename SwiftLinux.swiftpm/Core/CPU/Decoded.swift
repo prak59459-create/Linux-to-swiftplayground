@@ -67,11 +67,6 @@ public struct DecodedPage {
     /// RAM page number, or -1 for memory outside main RAM.
     public var ppn: Int32 = -1
     public var slots: UnsafeMutablePointer<DInst>? = nil
-    /// Per slot: hit counter, or 0x8000_0000 | function index of translated code (JIT builds).
-    public var jit: UnsafeMutablePointer<UInt32>? = nil
-    /// Incremented each time the page is (re)decoded; pending translations
-    /// made from older contents are dropped.
-    public var epoch: UInt32 = 0
 }
 
 enum Decoder {
@@ -393,7 +388,7 @@ enum Decoder {
 }
 
 extension Hart {
-    static let decodedPageBits = 9
+    static let decodedPageBits = 10
     static let decodedPageCount = 1 << decodedPageBits
 
     /// Placeholder page used while no page is current.
@@ -425,6 +420,11 @@ extension Hart {
             }
             return sl
         }
+        #if JITPROFILE
+        if e.pointee.key == UInt.max { Hart.profile[302] &+= 1 }
+        else if e.pointee.key != key { Hart.profile[300] &+= 1 }
+        else { Hart.profile[301] &+= 1 }
+        #endif
         // Evict whatever was here.
         if e.pointee.key != UInt.max && e.pointee.ppn >= 0 && e.pointee.key != key {
             let old = Int(e.pointee.ppn)
@@ -443,19 +443,9 @@ extension Hart {
         end.op = .pageEnd
         slots[Decoder.slotsPerPage] = end
         clearJITCache()
-        if jitInstall != nil {
-            if let j = e.pointee.jit {
-                memset(UnsafeMutableRawPointer(j), 0, Decoder.slotsPerPage * 4)
-            } else {
-                let j = UnsafeMutablePointer<UInt32>.allocate(capacity: Decoder.slotsPerPage)
-                j.initialize(repeating: 0, count: Decoder.slotsPerPage)
-                e.pointee.jit = j
-            }
-        }
         e.pointee.key = key
         e.pointee.gen = gen
         e.pointee.ppn = Int32(ppn)
-        e.pointee.epoch &+= 1
         if ppn >= 0 {
             bus.codeFlags[ppn] |= codeBit
             purgeWriteTLB(page)
@@ -499,7 +489,20 @@ extension Hart {
         }
     }
 
-    /// Forget all decoded instructions (FENCE.I, reset).
+    /// FENCE.I. This hart's stores to decoded code and device writes to
+    /// memory are tracked (Bus.codeFlags / codeGen), so a single hart only has
+    /// to re-check its current page. Stores by other harts are not tracked:
+    /// with several harts everything decoded is dropped.
+    public func fenceI() {
+        if smp {
+            flushDecodedCode()
+        } else {
+            s.pointee.decBase = UInt64.max
+            clearJITCache()
+        }
+    }
+
+    /// Forget all decoded instructions (multi-hart FENCE.I, reset).
     public func flushDecodedCode() {
         var i = 0
         while i < Hart.decodedPageCount {
@@ -518,6 +521,8 @@ extension Hart {
     /// decoded page if the store overwrites decoded instructions. Returns true
     /// when stores to the page may now use the fast path.
     func storeToCodePage(_ page: UnsafeMutableRawPointer, _ ppn: Int, _ off: Int, _ size: Int) -> Bool {
+        if jitInstall != nil && (bus.codeFlags[ppn] & Hart.jitBit) != 0 { dropJITTable(ppn) }
+        if (bus.codeFlags[ppn] & codeBit) == 0 { return true }
         let key = UInt(bitPattern: page) &>> 12
         let e = decoded + Int(truncatingIfNeeded: key & UInt(Hart.decodedPageCount - 1))
         guard e.pointee.key == key, let sl = e.pointee.slots else {
@@ -538,6 +543,55 @@ extension Hart {
         s.pointee.decBase = UInt64.max
         clearJITCache()
         return true
+    }
+
+    // MARK: - JIT tables (WebAssembly builds)
+
+    /// Per-slot JIT state of RAM page `ppn`: hit counters and translations.
+    /// Kept per physical page (not per decoded page), so translations survive
+    /// when the decoded-instruction cache evicts the page.
+    func jitTable(_ ppn: Int) -> UnsafeMutablePointer<UInt32> {
+        if jitTables == nil, bus.ramPages > 0 {
+            let t = UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>.allocate(capacity: bus.ramPages)
+            t.initialize(repeating: nil, count: bus.ramPages)
+            jitTables = t
+            let g = UnsafeMutablePointer<UInt32>.allocate(capacity: bus.ramPages * 2)
+            g.initialize(repeating: 0, count: bus.ramPages * 2)
+            jitGens = g
+        }
+        let tables = jitTables!, gens = jitGens!
+        if let t = tables[ppn] {
+            if gens[2 * ppn] != bus.codeGen[ppn] {
+                // The page was written (by a device or another path) since.
+                resetJITTable(t, ppn)
+            }
+            return t
+        }
+        let t = UnsafeMutablePointer<UInt32>.allocate(capacity: Decoder.slotsPerPage)
+        t.initialize(repeating: 0, count: Decoder.slotsPerPage)
+        tables[ppn] = t
+        gens[2 * ppn] = bus.codeGen[ppn]
+        return t
+    }
+
+    private func resetJITTable(_ t: UnsafeMutablePointer<UInt32>, _ ppn: Int) {
+        memset(UnsafeMutableRawPointer(t), 0, Decoder.slotsPerPage * 4)
+        let gens = jitGens!
+        gens[2 * ppn] = bus.codeGen[ppn]
+        gens[2 * ppn + 1] &+= 1      // epoch: pending translations become stale
+        bus.codeFlags[ppn] &= ~Hart.jitBit
+        clearJITCache()
+    }
+
+    /// A store hit a page with translations: forget them.
+    func dropJITTable(_ ppn: Int) {
+        bus.codeFlags[ppn] &= ~Hart.jitBit
+        if let tables = jitTables, let t = tables[ppn] { resetJITTable(t, ppn) }
+    }
+
+    /// Translation epoch of a RAM page (see `PendingBlock`).
+    func jitEpoch(_ ppn: Int) -> UInt32 {
+        return jitGens.map { $0[2 * ppn + 1] } ?? 0
     }
 
     /// Make the page of `s.pc` the current decoded page. Returns false when an
@@ -571,8 +625,8 @@ extension Hart {
         s.pointee.decHost = page
         s.pointee.decBase = vpn &<< 12
         if jitInstall != nil {
-            let key = UInt(bitPattern: page) &>> 12
-            s.pointee.decJit = decoded[Int(truncatingIfNeeded: key & UInt(Hart.decodedPageCount - 1))].jit
+            let ppn = ramPageNumber(page)
+            s.pointee.decJit = ppn >= 0 ? jitTable(ppn) : nil
         }
         return true
     }

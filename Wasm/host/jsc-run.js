@@ -204,4 +204,11 @@ if (line) print(line);
 const secs = now() - t0;
 const n = ex.engine_instructions();
 if (ex.engine_jit_stat) printErr(`[jit] ${(ex.engine_jit_stat(1) / 1e6).toFixed(1)} M instructions in translated code (${(100 * ex.engine_jit_stat(1) / ex.engine_instructions()).toFixed(1)}%), ${(ex.engine_jit_stat(0) / 1e6).toFixed(2)} M entries, ${(ex.engine_jit_stat(1) / Math.max(1, ex.engine_jit_stat(0))).toFixed(1)} per entry`);
+if (ex.engine_profile) {
+  const rows = [];
+  for (let i = 0; i < 512; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
+  rows.sort((a, b) => b[1] - a[1]);
+  printErr(`[decoded pages] evict ${ex.engine_profile(300)}, regen ${ex.engine_profile(301)}, fill ${ex.engine_profile(302)}`);
+  printErr('[interpreted ops] ' + rows.slice(0, 25).map(([i, v]) => (i >= 256 ? 'legacy/0x' + (i - 256).toString(16) : 'op' + i) + ':' + (v / 1e6).toFixed(1) + 'M').join(' '));
+}
 printErr(`[jsc] ${secs.toFixed(1)}s, ${(n / 1e6).toFixed(1)} M instructions, ${(n / secs / 1e6).toFixed(1)} MIPS avg, ${jitCount} blocks compiled (${(jitBytes / 1024).toFixed(0)} KB)`);

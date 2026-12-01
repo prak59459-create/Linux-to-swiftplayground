@@ -115,6 +115,10 @@ extension Hart {
             // locals up front costs more than it saves.
             let d = slot
             n &+= 1
+            #if JITPROFILE
+            Hart.profile[Int(d.pointee.op.rawValue)] &+= 1
+            if d.pointee.op == .legacy { Hart.profile[256 + Int(d.pointee.raw & 0x7F)] &+= 1 }
+            #endif
 
             switch d.pointee.op {
             case .undecoded:
@@ -923,7 +927,7 @@ extension Hart {
             case .fence:
                 if smp { HostAtomic.fence() }
             case .fencei:
-                flushDecodedCode()
+                fenceI()
                 decBase = UInt64.max
                 pc &+= d.len
                 continue run
@@ -995,6 +999,9 @@ extension Hart {
     /// costs the host far more than running a block a few hundred times in
     /// the interpreter, so only really hot code is translated.
     nonisolated(unsafe) public static var jitThreshold: UInt32 = 1000
+    #if JITPROFILE
+    nonisolated(unsafe) public static var profile = [UInt64](repeating: 0, count: 512)
+    #endif
     /// Marker for entry points that cannot be translated.
     static let jitNever: UInt32 = 0x7FFF_FFFF
     /// Marker for entry points whose translation waits in `jitPending`.
@@ -1007,17 +1014,16 @@ extension Hart {
     /// Translate the code starting at `index` of the current decoded page and
     /// queue it for compilation.
     func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int) {
-        guard jitInstall != nil, let jt = s.pointee.decJit else { return }
-        guard let body = BlockTranslator.translateBody(slots: page, start: index, decode: { i in
+        guard jitInstall != nil, let jt = s.pointee.decJit, let host = s.pointee.decHost else { return }
+        let ppn = ramPageNumber(host)
+        guard ppn >= 0, let body = BlockTranslator.translateBody(slots: page, start: index, decode: { i in
             self.decodeSlot(page + i, page)
         }) else {
             jt[index] = Hart.jitNever
             return
         }
-        let key = UInt(bitPattern: s.pointee.decHost!) &>> 12
-        let entry = decoded + Int(truncatingIfNeeded: key & UInt(Hart.decodedPageCount - 1))
         jt[index] = Hart.jitQueued
-        jitPending.append(PendingBlock(entry: entry, key: key, epoch: entry.pointee.epoch, index: index, body: body))
+        jitPending.append(PendingBlock(ppn: ppn, epoch: jitEpoch(ppn), index: index, body: body))
         jitPendingBytes += body.count
         if jitPending.count >= Hart.jitBatch || jitPendingBytes >= Hart.jitBatchBytes { flushJIT() }
     }
@@ -1029,6 +1035,14 @@ extension Hart {
         if jitPendingAge >= 3 { flushJIT() }
     }
 
+    /// The JIT table slot of a queued translation, if it is still waiting for it.
+    private func pendingSlot(_ p: PendingBlock) -> UnsafeMutablePointer<UInt32>? {
+        guard let tables = jitTables, let t = tables[p.ppn], jitEpoch(p.ppn) == p.epoch,
+              let gens = jitGens, gens[2 * p.ppn] == bus.codeGen[p.ppn],
+              t[p.index] == Hart.jitQueued else { return nil }
+        return t + p.index
+    }
+
     /// Compile all queued translations in one module and enable them.
     func flushJIT() {
         let pending = jitPending
@@ -1037,14 +1051,12 @@ extension Hart {
         jitPendingAge = 0
         guard !pending.isEmpty, let install = jitInstall else { return }
         func give_up() {
-            for p in pending where p.entry.pointee.key == p.key && p.entry.pointee.epoch == p.epoch {
-                if let jt = p.entry.pointee.jit, jt[p.index] == Hart.jitQueued { jt[p.index] = Hart.jitNever }
-            }
+            for p in pending { pendingSlot(p)?.pointee = Hart.jitNever }
         }
         if jitDispatcher == 0 {
             let d = BlockTranslator.dispatcherModule()
             let fn = d.withUnsafeBytes { install($0.baseAddress!, $0.count, 1) }
-            if fn == 0 || fn >= 0x8000_0000 { jitInstall = nil; give_up(); return }
+            if fn == 0 || fn >= 0x8000_0000 { give_up(); jitInstall = nil; return }
             jitDispatcher = fn
             let c = UnsafeMutablePointer<JITCacheEntry>.allocate(capacity: JITCache.count)
             c.initialize(repeating: JITCacheEntry(), count: JITCache.count)
@@ -1054,10 +1066,14 @@ extension Hart {
         let base = module.withUnsafeBytes { install($0.baseAddress!, $0.count, pending.count) }
         if base == 0 || base >= 0x8000_0000 - UInt32(pending.count) { give_up(); return }
         for (i, p) in pending.enumerated() {
-            // The page may have been dropped or re-decoded meanwhile.
-            guard p.entry.pointee.key == p.key, p.entry.pointee.epoch == p.epoch,
-                  let jt = p.entry.pointee.jit, jt[p.index] == Hart.jitQueued else { continue }
-            jt[p.index] = (base + UInt32(i)) | 0x8000_0000
+            // The page may have been written meanwhile.
+            guard let slot = pendingSlot(p) else { continue }
+            slot.pointee = (base + UInt32(i)) | 0x8000_0000
+            // Stores to the page must now drop its translations.
+            if (bus.codeFlags[p.ppn] & Hart.jitBit) == 0, let ram = bus.ram {
+                bus.codeFlags[p.ppn] |= Hart.jitBit
+                purgeWriteTLB(ram.host + (p.ppn << 12))
+            }
         }
     }
 

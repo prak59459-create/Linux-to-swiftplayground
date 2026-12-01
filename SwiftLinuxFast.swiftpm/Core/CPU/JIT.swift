@@ -16,8 +16,9 @@ import Foundation
 
 /// A translation waiting to be compiled (see `Hart.queueBlock`).
 struct PendingBlock {
-    var entry: UnsafeMutablePointer<DecodedPage>
-    var key: UInt
+    /// RAM page and slot of the entry point.
+    var ppn: Int
+    /// Translation epoch of the page when translated (see `Hart.jitTable`).
     var epoch: UInt32
     var index: Int
     var body: [UInt8]
@@ -173,6 +174,9 @@ struct BlockTranslator {
 
     /// Instructions of the block: (slot, byte offset from the block start).
     var insts: [(DInst, Int32)] = []
+    /// Indices in `insts` of jumps the block follows (it continues at the target).
+    var followed = Set<Int>()
+    static let maxFollowedJumps = 8
 
     static func regLocal(_ r: Int) -> UInt32 { return lReg0 + UInt32(r - 1) }
 
@@ -270,15 +274,32 @@ struct BlockTranslator {
         var t = BlockTranslator()
         var i = start
         var off: Int32 = 0
+        var visited = Set<Int>([start])
         while i < Decoder.slotsPerPage && t.insts.count < maxInstructions {
             if slots[i].op == .undecoded { decode(i) }
             let d = slots[i]
             if !supported(d.op) { break }
             t.insts.append((d, off))
+            if d.op == .jal {
+                // Follow direct jumps (and calls) within the page: the block
+                // goes on at the target instead of ending here.
+                let target = off + d.imm
+                let ti = start + Int(target / 2)
+                if target != 0 && ti >= 0 && ti < Decoder.slotsPerPage && !visited.contains(ti)
+                    && t.followed.count < maxFollowedJumps {
+                    t.followed.insert(t.insts.count - 1)
+                    visited.insert(ti)
+                    off = target
+                    i = ti
+                    continue
+                }
+                break
+            }
             if endsBlock(d.op) { break }
             let len = Int32(d.len)
             off += len
             i += Int(len) / 2
+            visited.insert(i)
         }
         if t.insts.isEmpty { return nil }
         // Registers used by the block.
@@ -352,11 +373,15 @@ struct BlockTranslator {
         var lastEnds = false
         for (index, item) in insts.enumerated() {
             emit(item.0, index: index, off: item.1)
-            lastEnds = BlockTranslator.endsBlock(item.0.op)
+            lastEnds = BlockTranslator.endsBlock(item.0.op) && !followed.contains(index)
         }
         if !lastEnds {
-            let last = insts[insts.count - 1]
-            exitAt(insts.count, pcOffset: last.1 + Int32(last.0.len))
+            // Fall through to the next instruction (or the target of a jump
+            // the block followed when the code there could not be added).
+            let lastIndex = insts.count - 1
+            let last = insts[lastIndex]
+            let next = followed.contains(lastIndex) ? last.1 + last.0.imm : last.1 + Int32(last.0.len)
+            exitAt(insts.count, pcOffset: next)
         }
         w.op(W.end)             // loop
         w.op(W.end)             // $exit
@@ -589,7 +614,9 @@ struct BlockTranslator {
             w.get(BlockTranslator.lPC); w.i64const(Int64(off) + Int64(d.imm)); w.op(W.i64add); writeReg(rd)
         case .jal:
             w.get(BlockTranslator.lPC); w.i64const(Int64(off) + Int64(d.len)); w.op(W.i64add); writeReg(rd)
-            if off + d.imm == 0 {
+            if followed.contains(index) {
+                // The next instruction of the block is the jump target.
+            } else if off + d.imm == 0 {
                 loopBack(index)
             } else {
                 exitAt(index + 1, pcOffset: off + d.imm)
