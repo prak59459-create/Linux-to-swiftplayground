@@ -6,6 +6,15 @@
 
 import Foundation
 
+/// Operand accessors for the slot being executed.
+extension UnsafeMutablePointer where Pointee == DInst {
+    @inline(__always) var rd: Int { return Int(truncatingIfNeeded: pointee.rd) }
+    @inline(__always) var rs1: Int { return Int(truncatingIfNeeded: pointee.rs1) }
+    @inline(__always) var rs2: Int { return Int(truncatingIfNeeded: pointee.rs2) }
+    @inline(__always) var imm: UInt64 { return UInt64(bitPattern: Int64(pointee.imm)) }
+    @inline(__always) var len: UInt64 { return UInt64(truncatingIfNeeded: pointee.len) }
+}
+
 extension Hart {
 
     /// The decoded-instruction loop pays off in optimized builds. Unoptimized
@@ -38,8 +47,8 @@ extension Hart {
         var wTLB = s.pointee.wTLB!
 
         run: while n < count {
-            let off = pc &- decBase
-            if off > 0xFFF {
+            let off0 = pc &- decBase
+            if off0 > 0xFFF {
                 s.pointee.pc = pc
                 if enterDecodedPage() {
                     decBase = s.pointee.decBase
@@ -54,22 +63,29 @@ extension Hart {
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
                 continue
             }
-            let slot = page + Int(truncatingIfNeeded: off &>> 1)
-            let d = slot.pointee
-            let rd = Int(truncatingIfNeeded: d.rd)
-            let rs1 = Int(truncatingIfNeeded: d.rs1)
-            let rs2 = Int(truncatingIfNeeded: d.rs2)
-            let imm = UInt64(bitPattern: Int64(d.imm))
-            let len = UInt64(truncatingIfNeeded: d.len)
+            var slot = page + Int(truncatingIfNeeded: off0 &>> 1)
+            // Straight-line code: walk the slots without recomputing them from
+            // pc. Control transfers, page ends and slow paths restart `run`.
+            step: while true {
+            // Fields are read where they are used: copying the whole slot into
+            // locals up front costs more than it saves.
+            let d = slot
             n &+= 1
 
-            switch d.op {
+            switch d.pointee.op {
             case .undecoded:
                 n &-= 1
-                decodeSlot(slot, off)
+                decodeSlot(slot, page)
+                continue step
+
+            case .pageEnd:
+                // pc already points to the first byte of the next page.
+                n &-= 1
+                continue run
 
             case .legacy:
                 n &-= 1
@@ -82,50 +98,64 @@ extension Hart {
                 rTLB = s.pointee.rTLB!
                 wTLB = s.pointee.wTLB!
                 if s.pointee.breakBatch { break run }
+                continue run
 
             // MARK: Upper immediates and jumps
             case .lui:
-                x[rd] = imm
-                pc &+= len
+                x[d.rd] = d.imm
+            case .luiC:
+                x[d.rd] = d.imm
+                pc &+= 2
+                slot += 1
+                continue step
             case .auipc:
-                x[rd] = pc &+ imm
-                pc &+= len
+                x[d.rd] = pc &+ d.imm
             case .jal:
-                x[rd] = pc &+ len
-                pc = pc &+ imm
+                x[d.rd] = pc &+ d.len
+                pc = pc &+ d.imm
+                continue run
             case .jalr:
-                let target = (x[rs1] &+ imm) & ~1
-                x[rd] = pc &+ len
+                let target = (x[d.rs1] &+ d.imm) & ~1
+                x[d.rd] = pc &+ d.len
                 pc = target
+                continue run
 
             // MARK: Branches
             case .beq:
-                pc = x[rs1] == x[rs2] ? pc &+ imm : pc &+ len
+                if x[d.rs1] == x[d.rs2] { pc = pc &+ d.imm; continue run }
+            case .beqC:
+                if x[d.rs1] == x[d.rs2] { pc = pc &+ d.imm; continue run }
+                pc &+= 2
+                slot += 1
+                continue step
             case .bne:
-                pc = x[rs1] != x[rs2] ? pc &+ imm : pc &+ len
+                if x[d.rs1] != x[d.rs2] { pc = pc &+ d.imm; continue run }
+            case .bneC:
+                if x[d.rs1] != x[d.rs2] { pc = pc &+ d.imm; continue run }
+                pc &+= 2
+                slot += 1
+                continue step
             case .blt:
-                pc = Int64(bitPattern: x[rs1]) < Int64(bitPattern: x[rs2]) ? pc &+ imm : pc &+ len
+                if Int64(bitPattern: x[d.rs1]) < Int64(bitPattern: x[d.rs2]) { pc = pc &+ d.imm; continue run }
             case .bge:
-                pc = Int64(bitPattern: x[rs1]) >= Int64(bitPattern: x[rs2]) ? pc &+ imm : pc &+ len
+                if Int64(bitPattern: x[d.rs1]) >= Int64(bitPattern: x[d.rs2]) { pc = pc &+ d.imm; continue run }
             case .bltu:
-                pc = x[rs1] < x[rs2] ? pc &+ imm : pc &+ len
+                if x[d.rs1] < x[d.rs2] { pc = pc &+ d.imm; continue run }
             case .bgeu:
-                pc = x[rs1] >= x[rs2] ? pc &+ imm : pc &+ len
+                if x[d.rs1] >= x[d.rs2] { pc = pc &+ d.imm; continue run }
 
             // MARK: Loads
             case .ld:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
-                    x[rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
-                    pc &+= len
+                    x[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 8) {
-                        x[rd] = v
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = v
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -133,21 +163,44 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
+            case .ldC:
+                let addr = x[d.rs1] &+ d.imm
+                let vpn = addr &>> 12
+                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn && (addr & 7) == 0 {
+                    x[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
+                } else {
+                    s.pointee.pc = pc
+                    if let v = loadSlow(addr, 8) {
+                        x[d.rd] = v
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
+                    } else {
+                        pc = s.pointee.pc
+                        decBase = s.pointee.decBase
+                        if decBase != UInt64.max { page = s.pointee.decPage! }
+                        rTLB = s.pointee.rTLB!
+                        wTLB = s.pointee.wTLB!
+                        if s.pointee.breakBatch { break run }
+                        continue run
+                    }
+                }
+                pc &+= 2
+                slot += 1
+                continue step
             case .lw:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
-                    x[rd] = sext32(UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee))
-                    pc &+= len
+                    x[d.rd] = sext32(UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee))
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 4) {
-                        x[rd] = sext32(v)
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = sext32(v)
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -155,21 +208,20 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
-            case .lwu:
-                let addr = x[rs1] &+ imm
+            case .lwC:
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
-                    x[rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
-                    pc &+= len
+                    x[d.rd] = sext32(UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee))
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 4) {
-                        x[rd] = v
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = sext32(v)
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -177,21 +229,44 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
+                    }
+                }
+                pc &+= 2
+                slot += 1
+                continue step
+            case .lwu:
+                let addr = x[d.rs1] &+ d.imm
+                let vpn = addr &>> 12
+                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn && (addr & 3) == 0 {
+                    x[d.rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
+                } else {
+                    s.pointee.pc = pc
+                    if let v = loadSlow(addr, 4) {
+                        x[d.rd] = v
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
+                    } else {
+                        pc = s.pointee.pc
+                        decBase = s.pointee.decBase
+                        if decBase != UInt64.max { page = s.pointee.decPage! }
+                        rTLB = s.pointee.rTLB!
+                        wTLB = s.pointee.wTLB!
+                        if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
             case .lh:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
-                    x[rd] = UInt64(bitPattern: Int64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: Int16.self).pointee))
-                    pc &+= len
+                    x[d.rd] = UInt64(bitPattern: Int64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: Int16.self).pointee))
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 2) {
-                        x[rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: v)))
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: v)))
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -199,21 +274,20 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
             case .lhu:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
-                    x[rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee)
-                    pc &+= len
+                    x[d.rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee)
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 2) {
-                        x[rd] = v
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = v
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -221,21 +295,20 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
             case .lb:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn {
-                    x[rd] = UInt64(bitPattern: Int64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: Int8.self)))
-                    pc &+= len
+                    x[d.rd] = UInt64(bitPattern: Int64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: Int8.self)))
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 1) {
-                        x[rd] = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: v)))
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: v)))
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -243,21 +316,20 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
             case .lbu:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn {
-                    x[rd] = UInt64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self))
-                    pc &+= len
+                    x[d.rd] = UInt64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self))
                 } else {
                     s.pointee.pc = pc
                     if let v = loadSlow(addr, 1) {
-                        x[rd] = v
-                        pc &+= len
-                        if s.pointee.breakBatch { break run }
+                        x[d.rd] = v
+                        if s.pointee.breakBatch { pc &+= d.len; break run }
                     } else {
                         pc = s.pointee.pc
                         decBase = s.pointee.decBase
@@ -265,80 +337,119 @@ extension Hart {
                         rTLB = s.pointee.rTLB!
                         wTLB = s.pointee.wTLB!
                         if s.pointee.breakBatch { break run }
+                        continue run
                     }
                 }
 
             // MARK: Stores
             case .sd:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
-                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = x[rs2]
-                    pc &+= len
+                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = x[d.rs2]
                 } else {
                     s.pointee.pc = pc
-                    if storeSlow(addr, 8, x[rs2]) { pc &+= len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    if storeSlow(addr, 8, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
+            case .sdC:
+                let addr = x[d.rs1] &+ d.imm
+                let vpn = addr &>> 12
+                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn && (addr & 7) == 0 {
+                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = x[d.rs2]
+                } else {
+                    s.pointee.pc = pc
+                    if storeSlow(addr, 8, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    decBase = s.pointee.decBase
+                    if decBase != UInt64.max { page = s.pointee.decPage! }
+                    rTLB = s.pointee.rTLB!
+                    wTLB = s.pointee.wTLB!
+                    if s.pointee.breakBatch { break run }
+                    continue run
+                }
+                pc &+= 2
+                slot += 1
+                continue step
             case .sw:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
-                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: x[rs2])
-                    pc &+= len
+                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: x[d.rs2])
                 } else {
                     s.pointee.pc = pc
-                    if storeSlow(addr, 4, x[rs2]) { pc &+= len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    if storeSlow(addr, 4, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
+            case .swC:
+                let addr = x[d.rs1] &+ d.imm
+                let vpn = addr &>> 12
+                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                if e.pointee.tag == vpn && (addr & 3) == 0 {
+                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: x[d.rs2])
+                } else {
+                    s.pointee.pc = pc
+                    if storeSlow(addr, 4, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    decBase = s.pointee.decBase
+                    if decBase != UInt64.max { page = s.pointee.decPage! }
+                    rTLB = s.pointee.rTLB!
+                    wTLB = s.pointee.wTLB!
+                    if s.pointee.breakBatch { break run }
+                    continue run
+                }
+                pc &+= 2
+                slot += 1
+                continue step
             case .sh:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
-                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: x[rs2])
-                    pc &+= len
+                    (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: x[d.rs2])
                 } else {
                     s.pointee.pc = pc
-                    if storeSlow(addr, 2, x[rs2]) { pc &+= len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    if storeSlow(addr, 2, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
             case .sb:
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn {
-                    e.pointee.host!.storeBytes(of: UInt8(truncatingIfNeeded: x[rs2]), toByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self)
-                    pc &+= len
+                    e.pointee.host!.storeBytes(of: UInt8(truncatingIfNeeded: x[d.rs2]), toByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self)
                 } else {
                     s.pointee.pc = pc
-                    if storeSlow(addr, 1, x[rs2]) { pc &+= len; s.pointee.pc = pc } else { pc = s.pointee.pc }
+                    if storeSlow(addr, 1, x[d.rs2]) { pc &+= d.len; s.pointee.pc = pc } else { pc = s.pointee.pc }
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
 
             // MARK: Floating-point loads and stores
-            case .fld, .flw, .fsd, .fsw:
+            case .fld, .flw, .fsd, .fsw, .fldC, .fsdC:
                 if (s.pointee.mstatus & MStatus.FS) == 0 {
                     s.pointee.pc = pc
-                    illegal(d.raw)
+                    illegal(d.pointee.raw)
                     pc = s.pointee.pc
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
@@ -347,14 +458,14 @@ extension Hart {
                     if s.pointee.breakBatch { break run }
                     continue run
                 }
-                let addr = x[rs1] &+ imm
+                let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
                 var done = false
-                switch d.op {
-                case .fld:
+                switch d.pointee.op {
+                case .fld, .fldC:
                     let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                     if e.pointee.tag == vpn && (addr & 7) == 0 {
-                        f[rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
+                        f[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
                         setFSDirty()
                         done = true
                     }
@@ -362,26 +473,24 @@ extension Hart {
                     let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
                     if e.pointee.tag == vpn && (addr & 3) == 0 {
                         let v = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
-                        f[rd] = 0xFFFF_FFFF_0000_0000 | v
+                        f[d.rd] = 0xFFFF_FFFF_0000_0000 | v
                         setFSDirty()
                         done = true
                     }
-                case .fsd:
+                case .fsd, .fsdC:
                     let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                     if e.pointee.tag == vpn && (addr & 7) == 0 {
-                        (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = f[rs2]
+                        (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = f[d.rs2]
                         done = true
                     }
                 default: // .fsw
                     let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                     if e.pointee.tag == vpn && (addr & 3) == 0 {
-                        (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: f[rs2])
+                        (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: f[d.rs2])
                         done = true
                     }
                 }
-                if done {
-                    pc &+= len
-                } else {
+                if !done {
                     // Slow path: the full interpreter handles faults and MMIO.
                     n &-= 1
                     s.pointee.pc = pc
@@ -393,309 +502,296 @@ extension Hart {
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
+                // Both lengths occur here (C.FLD / C.FSD).
+                pc &+= d.len
+                slot += Int(truncatingIfNeeded: d.pointee.len &>> 1)
+                continue step
 
             // MARK: Integer register-immediate
             case .addi:
-                x[rd] = x[rs1] &+ imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] &+ d.imm
+            case .addiC:
+                x[d.rd] = x[d.rs1] &+ d.imm
+                pc &+= 2
+                slot += 1
+                continue step
             case .slti:
-                x[rd] = Int64(bitPattern: x[rs1]) < Int64(bitPattern: imm) ? 1 : 0
-                pc &+= len
+                x[d.rd] = Int64(bitPattern: x[d.rs1]) < Int64(bitPattern: d.imm) ? 1 : 0
             case .sltiu:
-                x[rd] = x[rs1] < imm ? 1 : 0
-                pc &+= len
+                x[d.rd] = x[d.rs1] < d.imm ? 1 : 0
             case .xori:
-                x[rd] = x[rs1] ^ imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] ^ d.imm
             case .ori:
-                x[rd] = x[rs1] | imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] | d.imm
             case .andi:
-                x[rd] = x[rs1] & imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] & d.imm
+            case .andiC:
+                x[d.rd] = x[d.rs1] & d.imm
+                pc &+= 2
+                slot += 1
+                continue step
             case .slli:
-                x[rd] = x[rs1] &<< imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] &<< d.imm
+            case .slliC:
+                x[d.rd] = x[d.rs1] &<< d.imm
+                pc &+= 2
+                slot += 1
+                continue step
             case .srli:
-                x[rd] = x[rs1] &>> imm
-                pc &+= len
+                x[d.rd] = x[d.rs1] &>> d.imm
+            case .srliC:
+                x[d.rd] = x[d.rs1] &>> d.imm
+                pc &+= 2
+                slot += 1
+                continue step
             case .srai:
-                x[rd] = UInt64(bitPattern: Int64(bitPattern: x[rs1]) &>> Int64(bitPattern: imm))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(bitPattern: x[d.rs1]) &>> Int64(bitPattern: d.imm))
+            case .sraiC:
+                x[d.rd] = UInt64(bitPattern: Int64(bitPattern: x[d.rs1]) &>> Int64(bitPattern: d.imm))
+                pc &+= 2
+                slot += 1
+                continue step
             case .addiw:
-                x[rd] = sext32(x[rs1] &+ imm)
-                pc &+= len
+                x[d.rd] = sext32(x[d.rs1] &+ d.imm)
+            case .addiwC:
+                x[d.rd] = sext32(x[d.rs1] &+ d.imm)
+                pc &+= 2
+                slot += 1
+                continue step
             case .slliw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &<< UInt32(truncatingIfNeeded: imm)))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &<< UInt32(truncatingIfNeeded: d.imm)))
             case .srliw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &>> UInt32(truncatingIfNeeded: imm)))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &>> UInt32(truncatingIfNeeded: d.imm)))
             case .sraiw:
-                x[rd] = UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: x[rs1]) &>> Int32(truncatingIfNeeded: imm)))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: x[d.rs1]) &>> Int32(truncatingIfNeeded: d.imm)))
 
             // MARK: Integer register-register
             case .add:
-                x[rd] = x[rs1] &+ x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] &+ x[d.rs2]
+            case .addC:
+                x[d.rd] = x[d.rs1] &+ x[d.rs2]
+                pc &+= 2
+                slot += 1
+                continue step
             case .sub:
-                x[rd] = x[rs1] &- x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] &- x[d.rs2]
+            case .subC:
+                x[d.rd] = x[d.rs1] &- x[d.rs2]
+                pc &+= 2
+                slot += 1
+                continue step
             case .sll:
-                x[rd] = x[rs1] &<< x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] &<< x[d.rs2]
             case .slt:
-                x[rd] = Int64(bitPattern: x[rs1]) < Int64(bitPattern: x[rs2]) ? 1 : 0
-                pc &+= len
+                x[d.rd] = Int64(bitPattern: x[d.rs1]) < Int64(bitPattern: x[d.rs2]) ? 1 : 0
             case .sltu:
-                x[rd] = x[rs1] < x[rs2] ? 1 : 0
-                pc &+= len
+                x[d.rd] = x[d.rs1] < x[d.rs2] ? 1 : 0
             case .xor:
-                x[rd] = x[rs1] ^ x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] ^ x[d.rs2]
+            case .xorC:
+                x[d.rd] = x[d.rs1] ^ x[d.rs2]
+                pc &+= 2
+                slot += 1
+                continue step
             case .srl:
-                x[rd] = x[rs1] &>> x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] &>> x[d.rs2]
             case .sra:
-                x[rd] = UInt64(bitPattern: Int64(bitPattern: x[rs1]) &>> Int64(bitPattern: x[rs2] & 63))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(bitPattern: x[d.rs1]) &>> Int64(bitPattern: x[d.rs2] & 63))
             case .or:
-                x[rd] = x[rs1] | x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] | x[d.rs2]
+            case .orC:
+                x[d.rd] = x[d.rs1] | x[d.rs2]
+                pc &+= 2
+                slot += 1
+                continue step
             case .and:
-                x[rd] = x[rs1] & x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] & x[d.rs2]
+            case .andC:
+                x[d.rd] = x[d.rs1] & x[d.rs2]
+                pc &+= 2
+                slot += 1
+                continue step
             case .addw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &+ UInt32(truncatingIfNeeded: x[rs2])))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &+ UInt32(truncatingIfNeeded: x[d.rs2])))
+            case .addwC:
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &+ UInt32(truncatingIfNeeded: x[d.rs2])))
+                pc &+= 2
+                slot += 1
+                continue step
             case .subw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &- UInt32(truncatingIfNeeded: x[rs2])))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &- UInt32(truncatingIfNeeded: x[d.rs2])))
+            case .subwC:
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &- UInt32(truncatingIfNeeded: x[d.rs2])))
+                pc &+= 2
+                slot += 1
+                continue step
             case .sllw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &<< (UInt32(truncatingIfNeeded: x[rs2]) & 31)))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &<< (UInt32(truncatingIfNeeded: x[d.rs2]) & 31)))
             case .srlw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &>> (UInt32(truncatingIfNeeded: x[rs2]) & 31)))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &>> (UInt32(truncatingIfNeeded: x[d.rs2]) & 31)))
             case .sraw:
-                x[rd] = UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: x[rs1]) &>> Int32(truncatingIfNeeded: x[rs2] & 31)))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: x[d.rs1]) &>> Int32(truncatingIfNeeded: x[d.rs2] & 31)))
 
             // MARK: Multiply / divide
             case .mul:
-                x[rd] = x[rs1] &* x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] &* x[d.rs2]
             case .mulh:
-                x[rd] = UInt64(bitPattern: Int64(bitPattern: x[rs1]).multipliedFullWidth(by: Int64(bitPattern: x[rs2])).high)
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(bitPattern: x[d.rs1]).multipliedFullWidth(by: Int64(bitPattern: x[d.rs2])).high)
             case .mulhsu:
-                let a = x[rs1], b = x[rs2]
+                let a = x[d.rs1], b = x[d.rs2]
                 var hi = a.multipliedFullWidth(by: b).high
                 if Int64(bitPattern: a) < 0 { hi = hi &- b }
-                x[rd] = hi
-                pc &+= len
+                x[d.rd] = hi
             case .mulhu:
-                x[rd] = x[rs1].multipliedFullWidth(by: x[rs2]).high
-                pc &+= len
+                x[d.rd] = x[d.rs1].multipliedFullWidth(by: x[d.rs2]).high
             case .div:
-                let sa = Int64(bitPattern: x[rs1]), sb = Int64(bitPattern: x[rs2])
-                if sb == 0 { x[rd] = UInt64.max }
-                else if sa == Int64.min && sb == -1 { x[rd] = UInt64(bitPattern: sa) }
-                else { x[rd] = UInt64(bitPattern: sa / sb) }
-                pc &+= len
+                let sa = Int64(bitPattern: x[d.rs1]), sb = Int64(bitPattern: x[d.rs2])
+                if sb == 0 { x[d.rd] = UInt64.max }
+                else if sa == Int64.min && sb == -1 { x[d.rd] = UInt64(bitPattern: sa) }
+                else { x[d.rd] = UInt64(bitPattern: sa / sb) }
             case .divu:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = b == 0 ? UInt64.max : a / b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = b == 0 ? UInt64.max : a / b
             case .rem:
-                let sa = Int64(bitPattern: x[rs1]), sb = Int64(bitPattern: x[rs2])
-                if sb == 0 { x[rd] = UInt64(bitPattern: sa) }
-                else if sa == Int64.min && sb == -1 { x[rd] = 0 }
-                else { x[rd] = UInt64(bitPattern: sa % sb) }
-                pc &+= len
+                let sa = Int64(bitPattern: x[d.rs1]), sb = Int64(bitPattern: x[d.rs2])
+                if sb == 0 { x[d.rd] = UInt64(bitPattern: sa) }
+                else if sa == Int64.min && sb == -1 { x[d.rd] = 0 }
+                else { x[d.rd] = UInt64(bitPattern: sa % sb) }
             case .remu:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = b == 0 ? a : a % b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = b == 0 ? a : a % b
             case .mulw:
-                x[rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[rs1]) &* UInt32(truncatingIfNeeded: x[rs2])))
-                pc &+= len
+                x[d.rd] = sext32(UInt64(UInt32(truncatingIfNeeded: x[d.rs1]) &* UInt32(truncatingIfNeeded: x[d.rs2])))
             case .divw:
-                let sa = Int32(truncatingIfNeeded: x[rs1]), sb = Int32(truncatingIfNeeded: x[rs2])
-                if sb == 0 { x[rd] = UInt64.max }
-                else if sa == Int32.min && sb == -1 { x[rd] = UInt64(bitPattern: Int64(sa)) }
-                else { x[rd] = UInt64(bitPattern: Int64(sa / sb)) }
-                pc &+= len
+                let sa = Int32(truncatingIfNeeded: x[d.rs1]), sb = Int32(truncatingIfNeeded: x[d.rs2])
+                if sb == 0 { x[d.rd] = UInt64.max }
+                else if sa == Int32.min && sb == -1 { x[d.rd] = UInt64(bitPattern: Int64(sa)) }
+                else { x[d.rd] = UInt64(bitPattern: Int64(sa / sb)) }
             case .divuw:
-                let a = UInt32(truncatingIfNeeded: x[rs1]), b = UInt32(truncatingIfNeeded: x[rs2])
-                x[rd] = b == 0 ? UInt64.max : sext32(UInt64(a / b))
-                pc &+= len
+                let a = UInt32(truncatingIfNeeded: x[d.rs1]), b = UInt32(truncatingIfNeeded: x[d.rs2])
+                x[d.rd] = b == 0 ? UInt64.max : sext32(UInt64(a / b))
             case .remw:
-                let sa = Int32(truncatingIfNeeded: x[rs1]), sb = Int32(truncatingIfNeeded: x[rs2])
-                if sb == 0 { x[rd] = UInt64(bitPattern: Int64(sa)) }
-                else if sa == Int32.min && sb == -1 { x[rd] = 0 }
-                else { x[rd] = UInt64(bitPattern: Int64(sa % sb)) }
-                pc &+= len
+                let sa = Int32(truncatingIfNeeded: x[d.rs1]), sb = Int32(truncatingIfNeeded: x[d.rs2])
+                if sb == 0 { x[d.rd] = UInt64(bitPattern: Int64(sa)) }
+                else if sa == Int32.min && sb == -1 { x[d.rd] = 0 }
+                else { x[d.rd] = UInt64(bitPattern: Int64(sa % sb)) }
             case .remuw:
-                let a = UInt32(truncatingIfNeeded: x[rs1]), b = UInt32(truncatingIfNeeded: x[rs2])
-                x[rd] = b == 0 ? sext32(UInt64(a)) : sext32(UInt64(a % b))
-                pc &+= len
+                let a = UInt32(truncatingIfNeeded: x[d.rs1]), b = UInt32(truncatingIfNeeded: x[d.rs2])
+                x[d.rd] = b == 0 ? sext32(UInt64(a)) : sext32(UInt64(a % b))
 
             // MARK: Zba
             case .sh1add:
-                x[rd] = (x[rs1] &<< 1) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = (x[d.rs1] &<< 1) &+ x[d.rs2]
             case .sh2add:
-                x[rd] = (x[rs1] &<< 2) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = (x[d.rs1] &<< 2) &+ x[d.rs2]
             case .sh3add:
-                x[rd] = (x[rs1] &<< 3) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = (x[d.rs1] &<< 3) &+ x[d.rs2]
             case .adduw:
-                x[rd] = (x[rs1] & 0xFFFF_FFFF) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = (x[d.rs1] & 0xFFFF_FFFF) &+ x[d.rs2]
             case .sh1adduw:
-                x[rd] = ((x[rs1] & 0xFFFF_FFFF) &<< 1) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = ((x[d.rs1] & 0xFFFF_FFFF) &<< 1) &+ x[d.rs2]
             case .sh2adduw:
-                x[rd] = ((x[rs1] & 0xFFFF_FFFF) &<< 2) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = ((x[d.rs1] & 0xFFFF_FFFF) &<< 2) &+ x[d.rs2]
             case .sh3adduw:
-                x[rd] = ((x[rs1] & 0xFFFF_FFFF) &<< 3) &+ x[rs2]
-                pc &+= len
+                x[d.rd] = ((x[d.rs1] & 0xFFFF_FFFF) &<< 3) &+ x[d.rs2]
             case .slliuw:
-                x[rd] = (x[rs1] & 0xFFFF_FFFF) &<< imm
-                pc &+= len
+                x[d.rd] = (x[d.rs1] & 0xFFFF_FFFF) &<< d.imm
 
             // MARK: Zbb
             case .andn:
-                x[rd] = x[rs1] & ~x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] & ~x[d.rs2]
             case .orn:
-                x[rd] = x[rs1] | ~x[rs2]
-                pc &+= len
+                x[d.rd] = x[d.rs1] | ~x[d.rs2]
             case .xnor:
-                x[rd] = ~(x[rs1] ^ x[rs2])
-                pc &+= len
+                x[d.rd] = ~(x[d.rs1] ^ x[d.rs2])
             case .min:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = Int64(bitPattern: a) < Int64(bitPattern: b) ? a : b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = Int64(bitPattern: a) < Int64(bitPattern: b) ? a : b
             case .minu:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = a < b ? a : b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = a < b ? a : b
             case .max:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = Int64(bitPattern: a) > Int64(bitPattern: b) ? a : b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = Int64(bitPattern: a) > Int64(bitPattern: b) ? a : b
             case .maxu:
-                let a = x[rs1], b = x[rs2]
-                x[rd] = a > b ? a : b
-                pc &+= len
+                let a = x[d.rs1], b = x[d.rs2]
+                x[d.rd] = a > b ? a : b
             case .rol:
-                let a = x[rs1], sh = x[rs2] & 63
-                x[rd] = (a &<< sh) | (a &>> (64 &- sh))
-                pc &+= len
+                let a = x[d.rs1], sh = x[d.rs2] & 63
+                x[d.rd] = (a &<< sh) | (a &>> (64 &- sh))
             case .ror:
-                let a = x[rs1], sh = x[rs2] & 63
-                x[rd] = (a &>> sh) | (a &<< (64 &- sh))
-                pc &+= len
+                let a = x[d.rs1], sh = x[d.rs2] & 63
+                x[d.rd] = (a &>> sh) | (a &<< (64 &- sh))
             case .rori:
-                let a = x[rs1]
-                x[rd] = (a &>> imm) | (a &<< (64 &- imm))
-                pc &+= len
+                let a = x[d.rs1]
+                x[d.rd] = (a &>> d.imm) | (a &<< (64 &- d.imm))
             case .rolw:
-                let a = UInt32(truncatingIfNeeded: x[rs1]), sh = UInt32(truncatingIfNeeded: x[rs2]) & 31
-                x[rd] = sext32(UInt64((a &<< sh) | (a &>> (32 &- sh))))
-                pc &+= len
+                let a = UInt32(truncatingIfNeeded: x[d.rs1]), sh = UInt32(truncatingIfNeeded: x[d.rs2]) & 31
+                x[d.rd] = sext32(UInt64((a &<< sh) | (a &>> (32 &- sh))))
             case .rorw:
-                let a = UInt32(truncatingIfNeeded: x[rs1]), sh = UInt32(truncatingIfNeeded: x[rs2]) & 31
-                x[rd] = sext32(UInt64((a &>> sh) | (a &<< (32 &- sh))))
-                pc &+= len
+                let a = UInt32(truncatingIfNeeded: x[d.rs1]), sh = UInt32(truncatingIfNeeded: x[d.rs2]) & 31
+                x[d.rd] = sext32(UInt64((a &>> sh) | (a &<< (32 &- sh))))
             case .roriw:
-                let a = UInt32(truncatingIfNeeded: x[rs1]), sh = UInt32(truncatingIfNeeded: imm)
-                x[rd] = sext32(UInt64((a &>> sh) | (a &<< (32 &- sh))))
-                pc &+= len
+                let a = UInt32(truncatingIfNeeded: x[d.rs1]), sh = UInt32(truncatingIfNeeded: d.imm)
+                x[d.rd] = sext32(UInt64((a &>> sh) | (a &<< (32 &- sh))))
             case .clz:
-                x[rd] = UInt64(x[rs1].leadingZeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(x[d.rs1].leadingZeroBitCount)
             case .ctz:
-                x[rd] = UInt64(x[rs1].trailingZeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(x[d.rs1].trailingZeroBitCount)
             case .cpop:
-                x[rd] = UInt64(x[rs1].nonzeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(x[d.rs1].nonzeroBitCount)
             case .clzw:
-                x[rd] = UInt64(UInt32(truncatingIfNeeded: x[rs1]).leadingZeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(UInt32(truncatingIfNeeded: x[d.rs1]).leadingZeroBitCount)
             case .ctzw:
-                x[rd] = UInt64(UInt32(truncatingIfNeeded: x[rs1]).trailingZeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(UInt32(truncatingIfNeeded: x[d.rs1]).trailingZeroBitCount)
             case .cpopw:
-                x[rd] = UInt64(UInt32(truncatingIfNeeded: x[rs1]).nonzeroBitCount)
-                pc &+= len
+                x[d.rd] = UInt64(UInt32(truncatingIfNeeded: x[d.rs1]).nonzeroBitCount)
             case .sextb:
-                x[rd] = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: x[rs1])))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: x[d.rs1])))
             case .sexth:
-                x[rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: x[rs1])))
-                pc &+= len
+                x[d.rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: x[d.rs1])))
             case .zexth:
-                x[rd] = x[rs1] & 0xFFFF
-                pc &+= len
+                x[d.rd] = x[d.rs1] & 0xFFFF
             case .rev8:
-                x[rd] = x[rs1].byteSwapped
-                pc &+= len
+                x[d.rd] = x[d.rs1].byteSwapped
             case .orcb:
-                let a = x[rs1]
+                let a = x[d.rs1]
                 var r: UInt64 = 0
                 var i: UInt64 = 0
                 while i < 64 {
                     if (a &>> i) & 0xFF != 0 { r |= 0xFF &<< i }
                     i &+= 8
                 }
-                x[rd] = r
-                pc &+= len
+                x[d.rd] = r
 
             // MARK: Zicond / Zbs
             case .czeroeqz:
-                x[rd] = x[rs2] == 0 ? 0 : x[rs1]
-                pc &+= len
+                x[d.rd] = x[d.rs2] == 0 ? 0 : x[d.rs1]
             case .czeronez:
-                x[rd] = x[rs2] != 0 ? 0 : x[rs1]
-                pc &+= len
+                x[d.rd] = x[d.rs2] != 0 ? 0 : x[d.rs1]
             case .bclr:
-                x[rd] = x[rs1] & ~(1 &<< (x[rs2] & 63))
-                pc &+= len
+                x[d.rd] = x[d.rs1] & ~(1 &<< (x[d.rs2] & 63))
             case .bclri:
-                x[rd] = x[rs1] & ~(1 &<< imm)
-                pc &+= len
+                x[d.rd] = x[d.rs1] & ~(1 &<< d.imm)
             case .bext:
-                x[rd] = (x[rs1] &>> (x[rs2] & 63)) & 1
-                pc &+= len
+                x[d.rd] = (x[d.rs1] &>> (x[d.rs2] & 63)) & 1
             case .bexti:
-                x[rd] = (x[rs1] &>> imm) & 1
-                pc &+= len
+                x[d.rd] = (x[d.rs1] &>> d.imm) & 1
             case .binv:
-                x[rd] = x[rs1] ^ (1 &<< (x[rs2] & 63))
-                pc &+= len
+                x[d.rd] = x[d.rs1] ^ (1 &<< (x[d.rs2] & 63))
             case .binvi:
-                x[rd] = x[rs1] ^ (1 &<< imm)
-                pc &+= len
+                x[d.rd] = x[d.rs1] ^ (1 &<< d.imm)
             case .bset:
-                x[rd] = x[rs1] | (1 &<< (x[rs2] & 63))
-                pc &+= len
+                x[d.rd] = x[d.rs1] | (1 &<< (x[d.rs2] & 63))
             case .bseti:
-                x[rd] = x[rs1] | (1 &<< imm)
-                pc &+= len
+                x[d.rd] = x[d.rs1] | (1 &<< d.imm)
 
             // MARK: Floating point (fused multiply-add and arithmetic)
             case .fmaddd, .fmsubd, .fnmsubd, .fnmaddd, .faddd, .fsubd, .fmuld, .fdivd,
                  .fmadds, .fmsubs, .fnmsubs, .fnmadds, .fadds, .fsubs, .fmuls, .fdivs:
-                var rm = UInt64(d.rm)
+                var rm = UInt64(d.pointee.rm)
                 if rm == 7 { rm = s.pointee.frm }
                 if rm > 4 || (s.pointee.mstatus & MStatus.FS) == 0 {
                     // Illegal: let the full interpreter raise it.
@@ -711,12 +807,11 @@ extension Hart {
                     if s.pointee.breakBatch { break run }
                     continue run
                 }
-                executeFastFP(d, rm)
-                pc &+= len
+                executeFastFP(d.pointee, rm)
             case .fsgnjd, .fsgnjnd, .fsgnjxd, .fmvxd, .fmvdx:
                 if (s.pointee.mstatus & MStatus.FS) == 0 {
                     s.pointee.pc = pc
-                    illegal(d.raw)
+                    illegal(d.pointee.raw)
                     pc = s.pointee.pc
                     decBase = s.pointee.decBase
                     if decBase != UInt64.max { page = s.pointee.decPage! }
@@ -726,32 +821,31 @@ extension Hart {
                     continue run
                 }
                 let sign: UInt64 = 0x8000_0000_0000_0000
-                switch d.op {
+                switch d.pointee.op {
                 case .fsgnjd:
-                    f[rd] = (f[rs1] & ~sign) | (f[rs2] & sign)
+                    f[d.rd] = (f[d.rs1] & ~sign) | (f[d.rs2] & sign)
                     setFSDirty()
                 case .fsgnjnd:
-                    f[rd] = (f[rs1] & ~sign) | (~f[rs2] & sign)
+                    f[d.rd] = (f[d.rs1] & ~sign) | (~f[d.rs2] & sign)
                     setFSDirty()
                 case .fsgnjxd:
-                    f[rd] = f[rs1] ^ (f[rs2] & sign)
+                    f[d.rd] = f[d.rs1] ^ (f[d.rs2] & sign)
                     setFSDirty()
                 case .fmvxd:
-                    x[rd] = f[rs1]
+                    x[d.rd] = f[d.rs1]
                 default: // .fmvdx
-                    f[rd] = x[rs1]
+                    f[d.rd] = x[d.rs1]
                     setFSDirty()
                 }
-                pc &+= len
 
             // MARK: Atomic memory operations (fast path for cached pages)
             case .amow, .amod:
-                let addr = x[rs1]
+                let addr = x[d.rs1]
                 let vpn = addr &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
-                let size: UInt64 = d.op == .amod ? 8 : 4
-                if e.pointee.tag == vpn && (addr & (size &- 1)) == 0 && amoFast(d, e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)) {
-                    pc &+= len
+                let size: UInt64 = d.pointee.op == .amod ? 8 : 4
+                if e.pointee.tag == vpn && (addr & (size &- 1)) == 0 && amoFast(d.pointee, e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)) {
+                    // done
                 } else {
                     n &-= 1
                     s.pointee.pc = pc
@@ -763,14 +857,14 @@ extension Hart {
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
             case .cbozero:
-                let base = x[rs1] & ~UInt64(63)
+                let base = x[d.rs1] & ~UInt64(63)
                 let vpn = base &>> 12
                 let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
                 if e.pointee.tag == vpn && cboZeroAllowed() {
                     memset(e.pointee.host! + Int(truncatingIfNeeded: base & 0xFFF), 0, 64)
-                    pc &+= len
                 } else {
                     n &-= 1
                     s.pointee.pc = pc
@@ -782,16 +876,23 @@ extension Hart {
                     rTLB = s.pointee.rTLB!
                     wTLB = s.pointee.wTLB!
                     if s.pointee.breakBatch { break run }
+                    continue run
                 }
 
             // MARK: Fences
             case .fence:
                 if smp { HostAtomic.fence() }
-                pc &+= len
             case .fencei:
                 flushDecodedCode()
                 decBase = UInt64.max
-                pc &+= len
+                pc &+= d.len
+                continue run
+            }
+            // Fall-through: the next instruction in sequence. Only 4-byte
+            // instructions get here; compressed ones have their own cases
+            // (a constant step keeps the next slot address independent of a load).
+            pc &+= 4
+            slot += 2
             }
         }
         s.pointee.pc = pc

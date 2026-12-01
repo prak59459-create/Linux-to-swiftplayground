@@ -96,6 +96,32 @@ if args.first == "apptest" {
     print("apptest: FAIL")
     exit(1)
 }
+if args.first == "loopbench" {
+    // Interpreter micro benchmark: run a bare-metal binary in M-mode until it
+    // reaches the `done` address, several times, and report the best speed.
+    let bin = [UInt8](try Data(contentsOf: URL(fileURLWithPath: args[1])))
+    let doneAddr = UInt64(args[2], radix: 16)!
+    var best = Double.infinity
+    var count: UInt64 = 0
+    for _ in 0..<5 {
+        let bus = Bus()
+        let ram = MemoryRegion(base: 0x8000_0000, size: 64 << 20)
+        bus.addRAM(ram)
+        bus.writeData(0x8000_0000, bin)
+        let h = Hart(bus: bus)
+        h.reset(pc: 0x8000_0000)
+        var n: UInt64 = 0
+        let t0 = Date()
+        while h.s.pointee.pc != doneAddr && n < 2_000_000_000 {
+            n &+= UInt64(h.execute(1 << 16))
+        }
+        let el = Date().timeIntervalSince(t0)
+        best = min(best, el)
+        count = n
+    }
+    print(String(format: "loopbench: %.1f M instructions, best %.3f s, %.1f MIPS, %.2f ns/inst", Double(count) / 1e6, best, Double(count) / best / 1e6, best * 1e9 / Double(count)))
+    exit(0)
+}
 if args.first == "taptest" {
     // Unit checks for tapping on terminal text and mouse reports.
     var failures = 0

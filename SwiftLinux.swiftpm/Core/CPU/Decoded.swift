@@ -10,6 +10,8 @@ import Foundation
 /// the original interpreter (`legacy`).
 public enum DOp: UInt8 {
     case undecoded = 0
+    /// Sentinel after the last slot of a page (sequential execution ran off the page).
+    case pageEnd
     case legacy
     case lui, auipc, jal, jalr
     case beq, bne, blt, bge, bltu, bgeu
@@ -32,6 +34,9 @@ public enum DOp: UInt8 {
     case fsgnjd, fsgnjnd, fsgnjxd, fmvxd, fmvdx
     case amow, amod, cbozero
     case fence, fencei
+    // Compressed (2-byte) forms of the instructions RVC expands to.
+    case addiC, addiwC, luiC, slliC, srliC, sraiC, andiC, addC, subC, xorC, orC, andC, addwC, subwC
+    case lwC, ldC, swC, sdC, beqC, bneC, fldC, fsdC
 }
 
 /// One pre-decoded instruction (16 bytes).
@@ -66,6 +71,39 @@ public struct DecodedPage {
 
 enum Decoder {
     static let slotsPerPage = 2048
+    /// Allocated slots per page: one extra for the `pageEnd` sentinel.
+    static let allocatedSlots = 2049
+
+    /// The 2-byte form of an operation. The main loop advances by a constant
+    /// 4 bytes after an instruction; 2-byte instructions need their own cases.
+    static func compressedForm(_ op: DOp) -> DOp {
+        switch op {
+        case .addi: return .addiC
+        case .addiw: return .addiwC
+        case .lui: return .luiC
+        case .slli: return .slliC
+        case .srli: return .srliC
+        case .srai: return .sraiC
+        case .andi: return .andiC
+        case .add: return .addC
+        case .sub: return .subC
+        case .xor: return .xorC
+        case .or: return .orC
+        case .and: return .andC
+        case .addw: return .addwC
+        case .subw: return .subwC
+        case .lw: return .lwC
+        case .ld: return .ldC
+        case .sw: return .swC
+        case .sd: return .sdC
+        case .beq: return .beqC
+        case .bne: return .bneC
+        case .fld: return .fldC
+        case .fsd: return .fsdC
+        case .jal, .jalr, .legacy: return op      // these set pc themselves
+        default: return .legacy
+        }
+    }
 
     /// Decode one (already expanded) instruction. Unknown or unusual encodings
     /// become `.legacy` and run through the full interpreter.
@@ -392,10 +430,13 @@ extension Hart {
             slots = sl
             memset(UnsafeMutableRawPointer(sl), 0, Decoder.slotsPerPage * MemoryLayout<DInst>.stride)
         } else {
-            slots = UnsafeMutablePointer<DInst>.allocate(capacity: Decoder.slotsPerPage)
-            slots.initialize(repeating: DInst(), count: Decoder.slotsPerPage)
+            slots = UnsafeMutablePointer<DInst>.allocate(capacity: Decoder.allocatedSlots)
+            slots.initialize(repeating: DInst(), count: Decoder.allocatedSlots)
             e.pointee.slots = slots
         }
+        var end = DInst()
+        end.op = .pageEnd
+        slots[Decoder.slotsPerPage] = end
         e.pointee.key = key
         e.pointee.gen = gen
         e.pointee.ppn = Int32(ppn)
@@ -496,10 +537,10 @@ extension Hart {
         return true
     }
 
-    /// Decode the instruction at offset `off` of the current page into `slot`.
-    @inline(never) func decodeSlot(_ slot: UnsafeMutablePointer<DInst>, _ off: UInt64) {
+    /// Decode the instruction for `slot` of the current decoded `page`.
+    @inline(never) func decodeSlot(_ slot: UnsafeMutablePointer<DInst>, _ page: UnsafeMutablePointer<DInst>) {
         let host = s.pointee.decHost!
-        let o = Int(truncatingIfNeeded: off)
+        let o = (slot - page) &* 2
         let lo = UInt32((host + o).assumingMemoryBound(to: UInt16.self).pointee)
         if (lo & 3) != 3 {
             let inst = RVC.table[Int(truncatingIfNeeded: lo)]
@@ -511,7 +552,9 @@ extension Hart {
                 slot.pointee = d
                 return
             }
-            slot.pointee = Decoder.decode(inst, raw: lo, len: 2)
+            var d = Decoder.decode(inst, raw: lo, len: 2)
+            d.op = Decoder.compressedForm(d.op)
+            slot.pointee = d
             return
         }
         if o > 0xFFC {
