@@ -156,8 +156,9 @@ struct BlockTranslator {
     static let lAddr: UInt32 = 11      // i64: memory address
     static let lExitPC: UInt32 = 12    // i64: next pc when leaving
     static let lReg0: UInt32 = 13      // i64 x1...x31 at lReg0 + (r - 1)
+    static let lSkip: UInt32 = 44      // i64: instructions jumped over by forward branches in this iteration
     static let numI32Locals: UInt32 = 7
-    static let numI64Locals: UInt32 = 5 + 31
+    static let numI64Locals: UInt32 = 5 + 31 + 1
 
     let ctxX: UInt32 = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.x)!)
     let ctxR: UInt32 = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.rTLB)!)
@@ -177,6 +178,14 @@ struct BlockTranslator {
     /// Indices in `insts` of jumps the block follows (it continues at the target).
     var followed = Set<Int>()
     static let maxFollowedJumps = 8
+    /// Branches to a later instruction of the block: index -> target index.
+    /// They stay inside the function (a WebAssembly block ends at the target).
+    var forward = [Int: Int]()
+    /// Targets of `forward` branches whose blocks are open at the current
+    /// position, innermost (smallest) first.
+    var openTargets = [Int]()
+    /// Short forward jumps (j) that the block steps over instead of following.
+    static let maxForwardJump: Int32 = 512
 
     static func regLocal(_ r: Int) -> UInt32 { return lReg0 + UInt32(r - 1) }
 
@@ -228,10 +237,13 @@ struct BlockTranslator {
             w.i32const(Int32(count))
             w.op(W.i32add)
         }
+        if !forward.isEmpty {
+            w.get(BlockTranslator.lSkip); w.op(W.i32wrap); w.op(W.i32sub)
+        }
         w.set(BlockTranslator.lExitCnt)
         // The exit block encloses the main loop: depth = enclosing blocks + loop + 0
         w.op(W.br)
-        w.u32(loopDepth + 1)
+        w.u32(loopDepth + UInt32(openTargets.count) + 1)
     }
 
     mutating func exitAt(_ count: Int, pcOffset: Int32) {
@@ -249,6 +261,10 @@ struct BlockTranslator {
         w.get(BlockTranslator.lCnt)
         w.i32const(Int32(index + 1))
         w.op(W.i32add)
+        if !forward.isEmpty {
+            w.get(BlockTranslator.lSkip); w.op(W.i32wrap); w.op(W.i32sub)
+            w.i64const(0); w.set(BlockTranslator.lSkip)
+        }
         w.set(BlockTranslator.lCnt)
         w.get(BlockTranslator.lCnt)
         w.get(BlockTranslator.lBudget)
@@ -260,7 +276,19 @@ struct BlockTranslator {
         w.op(W.end)
         // br to the loop: depth = number of enclosing blocks inside the loop
         w.op(W.br)
-        w.u32(loopDepth)
+        w.u32(loopDepth + UInt32(openTargets.count))
+    }
+
+    /// Branch to instruction `target` of the block (a later one): count the
+    /// instructions jumped over and leave the WebAssembly block that ends there.
+    mutating func branchForward(from index: Int, to target: Int) {
+        let skipped = target - index - 1
+        if skipped > 0 {
+            w.get(BlockTranslator.lSkip); w.i64const(Int64(skipped)); w.op(W.i64add); w.set(BlockTranslator.lSkip)
+        }
+        let k = openTargets.firstIndex(of: target)!
+        w.op(W.br)
+        w.u32(loopDepth + UInt32(k))
     }
 
     /// Nesting depth of the current position relative to the main loop.
@@ -281,21 +309,27 @@ struct BlockTranslator {
             if !supported(d.op) { break }
             t.insts.append((d, off))
             if d.op == .jal {
-                // Follow direct jumps (and calls) within the page: the block
-                // goes on at the target instead of ending here.
                 let target = off + d.imm
                 let ti = start + Int(target / 2)
-                if target != 0 && ti >= 0 && ti < Decoder.slotsPerPage && !visited.contains(ti)
+                if d.rd == 32 && d.imm > 0 && d.imm <= maxForwardJump {
+                    // A short jump forward (e.g. over an else part): keep
+                    // translating in order; if the target is reached it becomes
+                    // a branch inside the function.
+                } else if target != 0 && ti >= 0 && ti < Decoder.slotsPerPage && !visited.contains(ti)
                     && t.followed.count < maxFollowedJumps {
+                    // Follow direct jumps (and calls) within the page: the block
+                    // goes on at the target instead of ending here.
                     t.followed.insert(t.insts.count - 1)
                     visited.insert(ti)
                     off = target
                     i = ti
                     continue
+                } else {
+                    break
                 }
+            } else if endsBlock(d.op) {
                 break
             }
-            if endsBlock(d.op) { break }
             let len = Int32(d.len)
             off += len
             i += Int(len) / 2
@@ -311,6 +345,18 @@ struct BlockTranslator {
         for (d, o) in t.insts where (d.op == .beq || d.op == .bne || d.op == .blt || d.op == .bge || d.op == .bltu ||
                                     d.op == .bgeu || d.op == .beqC || d.op == .bneC || d.op == .jal) && o + d.imm == 0 {
             t.hasLoop = true
+        }
+        // Branches to later instructions of the block.
+        var position = [Int32: Int]()
+        for (k, item) in t.insts.enumerated() { position[item.1] = k }
+        for (k, item) in t.insts.enumerated() where !t.followed.contains(k) {
+            let d = item.0
+            switch d.op {
+            case .beq, .bne, .blt, .bge, .bltu, .bgeu, .beqC, .bneC, .jal:
+                if let j = position[item.1 + d.imm], j > k { t.forward[k] = j }
+            default:
+                break
+            }
         }
         t.emitBody()
         var body = WasmWriter()
@@ -367,11 +413,20 @@ struct BlockTranslator {
             w.load(W.i64load, align: 3, offset: UInt32(8 * r))
             w.set(BlockTranslator.regLocal(r))
         }
+        if !forward.isEmpty { w.i64const(0); w.set(BlockTranslator.lSkip) }
         w.op(W.block); w.byte(W.void)    // $exit
         w.op(W.loop); w.byte(W.void)     // $top
         loopDepth = 0
+        // One WebAssembly block per forward target, all opened here and each
+        // ended right before its target instruction (so they nest).
+        openTargets = Array(Set(forward.values)).sorted()
+        for _ in openTargets { w.op(W.block); w.byte(W.void) }
         var lastEnds = false
         for (index, item) in insts.enumerated() {
+            while let first = openTargets.first, first == index {
+                w.op(W.end)
+                openTargets.removeFirst()
+            }
             emit(item.0, index: index, off: item.1)
             lastEnds = BlockTranslator.endsBlock(item.0.op) && !followed.contains(index)
         }
@@ -504,7 +559,9 @@ struct BlockTranslator {
         readReg(Int(d.rs1)); readReg(Int(d.rs2)); w.op(op)
         w.op(W.if_); w.byte(W.void)
         loopDepth += 1
-        if off + d.imm == 0 {
+        if let target = forward[index] {
+            branchForward(from: index, to: target)
+        } else if off + d.imm == 0 {
             loopBack(index)
         } else {
             exitAt(index + 1, pcOffset: off + d.imm)
@@ -616,6 +673,8 @@ struct BlockTranslator {
             w.get(BlockTranslator.lPC); w.i64const(Int64(off) + Int64(d.len)); w.op(W.i64add); writeReg(rd)
             if followed.contains(index) {
                 // The next instruction of the block is the jump target.
+            } else if let target = forward[index] {
+                branchForward(from: index, to: target)
             } else if off + d.imm == 0 {
                 loopBack(index)
             } else {
