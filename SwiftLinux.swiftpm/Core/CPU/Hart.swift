@@ -31,6 +31,20 @@ public final class Hart {
 
     /// When true, ECALLs from S-mode are serviced by `ecallHook` (high level SBI).
     public var hleSBI: Bool = true
+    /// Index of this hart (equal to mhartid).
+    public let index: Int
+    /// Several harts run on different host threads: use atomic memory operations.
+    public var smp = false
+    /// Sleep / wake-up for this hart's thread.
+    public let waiter = EventWaiter()
+    /// Instructions run by this hart (updated by its own thread).
+    public var executed: UInt64 = 0
+    // Raw pointers to fields of `s` that other threads access atomically.
+    let ipiPtr: UnsafeMutableRawPointer
+    let asyncPtr: UnsafeMutableRawPointer
+    let reqSeqPtr: UnsafeMutableRawPointer
+    let doneSeqPtr: UnsafeMutableRawPointer
+    let hsmPtr: UnsafeMutableRawPointer
     /// SBI implementation. Returns true when the call was handled.
     public var ecallHook: ((Hart) -> ECallResult)?
     /// Firmware gate (instruction fetch from the gate region).
@@ -51,6 +65,13 @@ public final class Hart {
         f.initialize(repeating: 0, count: 32)
         s = .allocate(capacity: 1)
         s.initialize(to: HartState())
+        index = Int(hartID)
+        let base = UnsafeMutableRawPointer(s)
+        ipiPtr = base + MemoryLayout<HartState>.offset(of: \HartState.ipiPending)!
+        asyncPtr = base + MemoryLayout<HartState>.offset(of: \HartState.asyncReq)!
+        reqSeqPtr = base + MemoryLayout<HartState>.offset(of: \HartState.reqSeq)!
+        doneSeqPtr = base + MemoryLayout<HartState>.offset(of: \HartState.doneSeq)!
+        hsmPtr = base + MemoryLayout<HartState>.offset(of: \HartState.hsmState)!
         tlbCount = (Hart.dataSets * 2 + Hart.fetchSets) * Hart.tlbSize
         tlb = .allocate(capacity: tlbCount)
         tlb.initialize(repeating: TLBEntry(tag: UInt64.max, host: nil), count: tlbCount)
@@ -77,8 +98,19 @@ public final class Hart {
     /// Reset architectural state.
     public func reset(pc: UInt64) {
         let hartid = s.pointee.mhartid
+        // Cross-hart fields survive a reset of the architectural state.
+        let ipi = s.pointee.ipiPending, req = s.pointee.asyncReq
+        let reqSeq = s.pointee.reqSeq, doneSeq = s.pointee.doneSeq
+        let hsm = s.pointee.hsmState, start = s.pointee.startAddr, opaque = s.pointee.startOpaque
         s.pointee = HartState()
         s.pointee.mhartid = hartid
+        s.pointee.ipiPending = ipi
+        s.pointee.asyncReq = req
+        s.pointee.reqSeq = reqSeq
+        s.pointee.doneSeq = doneSeq
+        s.pointee.hsmState = hsm
+        s.pointee.startAddr = start
+        s.pointee.startOpaque = opaque
         for i in 0..<32 { x[i] = 0; f[i] = 0 }
         s.pointee.pc = pc
         s.pointee.priv = Priv.M

@@ -173,6 +173,7 @@ while i < args.count {
     case "-initrd": initrd = next()
     case "-append": cmdline = next()
     case "-m": config.memoryMB = Int(next())!
+    case "-smp": config.cpus = Int(next())!
     case "-drive": config.disks.append(DiskConfig(path: next()))
     case "-cdrom": config.disks.append(DiskConfig(path: next(), readOnly: true, isCDROM: true))
     case "-nonet": config.network = false

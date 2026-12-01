@@ -10,7 +10,10 @@ import Foundation
 
 public final class UEFIFirmware: FirmwareHost {
     public internal(set) weak var machine: Machine?
-    var hart: Hart { return machine!.hart }
+    /// The hart that called into the firmware (runtime services may be called
+    /// from any hart once the kernel runs).
+    var currentHart: Hart?
+    var hart: Hart { return currentHart ?? machine!.hart }
     var bus: Bus { return machine!.bus }
     public let memmap = EFIMemoryMap()
 
@@ -201,6 +204,8 @@ public final class UEFIFirmware: FirmwareHost {
     }
 
     public func gate(_ h: Hart, _ pa: UInt64) {
+        currentHart = h
+        defer { currentHart = nil }
         let idx = Int((pa - MemMap.gateBase) / 4)
         if idx < gateHandlers.count {
             gateHandlers[idx](h)

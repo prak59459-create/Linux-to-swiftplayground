@@ -37,6 +37,7 @@ struct NewVMView: View {
     @State private var template: Template = .bundledAlpine
     @State private var name = "Alpine Linux"
     @State private var memoryMB = 512
+    @State private var cpus = VMConfig.defaultCPUs
     @State private var diskGB = 8
     @State private var display = false
     @State private var catalogIndex = 0
@@ -87,6 +88,7 @@ struct NewVMView: View {
                             Text(mb >= 1024 ? String(format: "%.1f GB", Double(mb) / 1024) : "\(mb) MB").tag(mb)
                         }
                     }
+                    Stepper("CPU: \(cpus) コア", value: $cpus, in: 1...VMConfig.maxCPUs)
                     Stepper("ディスク: \(diskGB) GB", value: $diskGB, in: template == .bundledAlpine ? 4...512 : 1...512)
                     Toggle("グラフィック画面", isOn: $display)
                 }
@@ -114,7 +116,7 @@ struct NewVMView: View {
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType.item], allowsMultipleSelection: false) { result in
                 if case .success(let urls) = result, let url = urls.first {
-                    let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: importAsCD ? diskGB : 0, display: display)
+                    let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: importAsCD ? diskGB : 0, display: display, cpus: cpus)
                     store.importFile(url, to: vm.id, kind: importAsCD ? .cdrom : .disk)
                     onCreated(vm.id)
                     dismiss()
@@ -160,20 +162,20 @@ struct NewVMView: View {
     private func create() {
         switch template {
         case .bundledAlpine:
-            store.createBundledAlpine(name: name, memoryMB: memoryMB, display: display, diskGB: diskGB) { id in
+            store.createBundledAlpine(name: name, memoryMB: memoryMB, display: display, diskGB: diskGB, cpus: cpus) { id in
                 if let id = id { onCreated(id) }
             }
             dismiss()
         case .download:
             let entry = OSCatalogEntry.all[catalogIndex]
-            let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: diskGB, display: display)
+            let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: diskGB, display: display, cpus: cpus)
             store.downloadInstaller(entry, to: vm.id)
             onCreated(vm.id)
             dismiss()
         case .importImage:
             showImporter = true
         case .empty:
-            let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: diskGB, display: display)
+            let vm = store.createEmptyVM(name: name, memoryMB: memoryMB, diskGB: diskGB, display: display, cpus: cpus)
             onCreated(vm.id)
             dismiss()
         }

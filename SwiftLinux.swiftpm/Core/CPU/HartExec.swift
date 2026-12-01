@@ -406,6 +406,8 @@ extension Hart {
 
             case 0x0F: // MISC-MEM
                 if f3 == 0 || f3 == 1 {
+                    if smp { HostAtomic.fence() }
+                    if f3 == 1 { flushDecodedCode() }
                     s.pointee.pc = pc &+ ilen        // FENCE / FENCE.I
                 } else if f3 == 2 && rd == 0 {
                     executeCBO(inst, raw, ilen)
@@ -453,15 +455,33 @@ extension Hart {
             guard let v = isD ? load64(addr) : load32(addr) else { return }
             x[rd] = isD ? v : sext32(v)
             s.pointee.reservation = pa
+            s.pointee.resValue = v
+            if smp { HostAtomic.fence() }
             s.pointee.pc = s.pointee.pc &+ ilen
             return
         }
         if f5 == 3 { // SC
             guard let pa = translate(addr, Hart.accStore) else { return }
             if s.pointee.reservation == pa {
-                let ok = isD ? store64(addr, x[rs2]) : store32(addr, x[rs2])
-                if !ok { return }
-                x[rd] = 0
+                var stored = false
+                if smp {
+                    let (hp, ok) = atomicHostPointer(addr, Int(size))
+                    if !ok { return }
+                    if let p = hp {
+                        if isD {
+                            stored = HostAtomic.cas64(p, s.pointee.resValue, x[rs2])
+                        } else {
+                            stored = HostAtomic.cas32(p, UInt32(truncatingIfNeeded: s.pointee.resValue), UInt32(truncatingIfNeeded: x[rs2]))
+                        }
+                    } else {
+                        if !(isD ? store64(addr, x[rs2]) : store32(addr, x[rs2])) { return }
+                        stored = true
+                    }
+                } else {
+                    if !(isD ? store64(addr, x[rs2]) : store32(addr, x[rs2])) { return }
+                    stored = true
+                }
+                x[rd] = stored ? 0 : 1
             } else {
                 x[rd] = 1
             }
@@ -470,44 +490,27 @@ extension Hart {
             return
         }
         // AMO read-modify-write: check store permission first (store/AMO fault)
-        if translate(addr, Hart.accStore) == nil { return }
+        let (hp, ok) = atomicHostPointer(addr, Int(size))
+        if !ok { return }
+        if let p = hp {
+            if !amoHost(f5, isD, p, x[rs2], rd) { illegal(raw); return }
+            s.pointee.pc = s.pointee.pc &+ ilen
+            return
+        }
+        // Not plain RAM (MMIO): ordinary load and store.
         guard let old = isD ? load64(addr) : load32(addr) else { return }
         let src = x[rs2]
         var nv: UInt64
-        if isD {
-            switch f5 {
-            case 0x01: nv = src
-            case 0x00: nv = old &+ src
-            case 0x04: nv = old ^ src
-            case 0x0C: nv = old & src
-            case 0x08: nv = old | src
-            case 0x10: nv = Int64(bitPattern: old) < Int64(bitPattern: src) ? old : src
-            case 0x14: nv = Int64(bitPattern: old) > Int64(bitPattern: src) ? old : src
-            case 0x18: nv = old < src ? old : src
-            case 0x1C: nv = old > src ? old : src
-            default: illegal(raw); return
-            }
-            if !store64(addr, nv) { return }
-            x[rd] = old
-        } else {
-            let o32 = UInt32(truncatingIfNeeded: old)
-            let s32 = UInt32(truncatingIfNeeded: src)
-            var r: UInt32
-            switch f5 {
-            case 0x01: r = s32
-            case 0x00: r = o32 &+ s32
-            case 0x04: r = o32 ^ s32
-            case 0x0C: r = o32 & s32
-            case 0x08: r = o32 | s32
-            case 0x10: r = Int32(bitPattern: o32) < Int32(bitPattern: s32) ? o32 : s32
-            case 0x14: r = Int32(bitPattern: o32) > Int32(bitPattern: s32) ? o32 : s32
-            case 0x18: r = o32 < s32 ? o32 : s32
-            case 0x1C: r = o32 > s32 ? o32 : s32
-            default: illegal(raw); return
-            }
-            if !store32(addr, UInt64(r)) { return }
-            x[rd] = sext32(old)
+        switch f5 {
+        case 0x01: nv = src
+        case 0x00: nv = old &+ src
+        case 0x04: nv = old ^ src
+        case 0x0C: nv = old & src
+        case 0x08: nv = old | src
+        default: illegal(raw); return
         }
+        if !(isD ? store64(addr, nv) : store32(addr, nv)) { return }
+        x[rd] = isD ? old : sext32(old)
         s.pointee.pc = s.pointee.pc &+ ilen
     }
 

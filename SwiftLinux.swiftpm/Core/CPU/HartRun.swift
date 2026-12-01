@@ -786,6 +786,7 @@ extension Hart {
 
             // MARK: Fences
             case .fence:
+                if smp { HostAtomic.fence() }
                 pc &+= len
             case .fencei:
                 flushDecodedCode()
@@ -851,47 +852,7 @@ extension Hart {
 
     /// AMO on a host pointer. Returns false for an unknown operation.
     @inline(__always) func amoFast(_ d: DInst, _ p: UnsafeMutableRawPointer) -> Bool {
-        let src = x[Int(truncatingIfNeeded: d.rs2)]
-        let rd = Int(truncatingIfNeeded: d.rd)
-        if d.op == .amod {
-            let q = p.assumingMemoryBound(to: UInt64.self)
-            let old = q.pointee
-            var nv: UInt64
-            switch d.aux {
-            case 0x01: nv = src
-            case 0x00: nv = old &+ src
-            case 0x04: nv = old ^ src
-            case 0x0C: nv = old & src
-            case 0x08: nv = old | src
-            case 0x10: nv = Int64(bitPattern: old) < Int64(bitPattern: src) ? old : src
-            case 0x14: nv = Int64(bitPattern: old) > Int64(bitPattern: src) ? old : src
-            case 0x18: nv = old < src ? old : src
-            case 0x1C: nv = old > src ? old : src
-            default: return false
-            }
-            q.pointee = nv
-            x[rd] = old
-            return true
-        }
-        let q = p.assumingMemoryBound(to: UInt32.self)
-        let o32 = q.pointee
-        let s32 = UInt32(truncatingIfNeeded: src)
-        var r: UInt32
-        switch d.aux {
-        case 0x01: r = s32
-        case 0x00: r = o32 &+ s32
-        case 0x04: r = o32 ^ s32
-        case 0x0C: r = o32 & s32
-        case 0x08: r = o32 | s32
-        case 0x10: r = Int32(bitPattern: o32) < Int32(bitPattern: s32) ? o32 : s32
-        case 0x14: r = Int32(bitPattern: o32) > Int32(bitPattern: s32) ? o32 : s32
-        case 0x18: r = o32 < s32 ? o32 : s32
-        case 0x1C: r = o32 > s32 ? o32 : s32
-        default: return false
-        }
-        q.pointee = r
-        x[rd] = sext32(UInt64(o32))
-        return true
+        return amoHost(UInt32(d.aux), d.op == .amod, p, x[Int(truncatingIfNeeded: d.rs2)], Int(truncatingIfNeeded: d.rd))
     }
 
     /// Whether cbo.zero may run at the current privilege level.

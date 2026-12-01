@@ -35,6 +35,8 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
     var memoryMB: Int = 512
+    /// Virtual CPUs (nil in configurations saved before this setting existed: 1).
+    var cpus: Int? = nil
     var boot: VMBootKind = .uefi
     var kernelFile: String? = nil
     var initrdFile: String? = nil
@@ -55,6 +57,16 @@ struct VMConfig: Codable, Identifiable, Hashable {
 
     init(name: String) {
         self.name = name
+    }
+
+    /// Number of virtual CPUs to run.
+    var cpuCount: Int { return max(1, min(VMConfig.maxCPUs, cpus ?? 1)) }
+
+    static let maxCPUs = 8
+
+    /// Suggested CPU count for new machines: half of the host cores, at most 4.
+    static var defaultCPUs: Int {
+        return max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
     }
 }
 

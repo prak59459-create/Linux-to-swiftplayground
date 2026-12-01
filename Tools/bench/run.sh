@@ -9,6 +9,7 @@ WORK=${WORK:-/tmp/swiftlinux-bench}
 rm -rf "$WORK/root"; mkdir -p "$WORK"
 cp -a "$ROOT" "$WORK/root"
 riscv64-linux-gnu-gcc -O2 -static -march=rv64gc -o "$WORK/root/rvbench" "$HERE/rvbench.c"
+riscv64-linux-gnu-gcc -O2 -static -march=rv64gc -pthread -o "$WORK/root/rvsmp" "$HERE/rvsmp.c"
 cat > "$WORK/root/init" <<'INIT'
 #!/bin/sh
 mount -t proc proc /proc
@@ -18,6 +19,7 @@ n=$(grep -c ^processor /proc/cpuinfo)
 echo "BENCH-START cpus=$n uptime=$(cut -d' ' -f1 /proc/uptime)"
 /rvbench ${BENCH_SCALE:-3}
 if [ "$n" -gt 1 ]; then
+  /rvsmp; /rvsmp
   echo "parallel x$n:"
   i=0
   while [ $i -lt $n ]; do /rvbench ${BENCH_SCALE:-3} > /tmp/out$i & i=$((i+1)); done
@@ -30,5 +32,5 @@ poweroff -f
 INIT
 chmod +x "$WORK/root/init"
 (cd "$WORK/root" && find . | cpio -o -H newc 2>/dev/null | gzip -1 > "$WORK/bench.cpio.gz")
-RVMIPS=${RVMIPS:-} "$EMU" -kernel "$KERNEL" -initrd "$WORK/bench.cpio.gz" -m 512 -nonet \
+"$EMU" -kernel "$KERNEL" -initrd "$WORK/bench.cpio.gz" -m 512 -nonet \
   -append "console=ttyS0 quiet" -time ${BENCH_TIMEOUT:-900} "$@" < /dev/null

@@ -88,6 +88,8 @@ public final class Bus {
 
     /// Called when a MMIO access touches an unmapped address (for debugging).
     public var onUnmapped: ((UInt64, Bool) -> Void)?
+    /// Held around device accesses when several harts run.
+    public var mmioLock: NSRecursiveLock?
 
     /// Per main-RAM page: bit h set when hart h has decoded instructions from it.
     public private(set) var codeFlags: UnsafeMutablePointer<UInt8> = Bus.noFlags
@@ -203,6 +205,11 @@ public final class Bus {
             }
         }
         if let m = findMMIO(pa) {
+            if let l = mmioLock {
+                l.lock()
+                defer { l.unlock() }
+                return m.device.mmioRead(pa &- m.base, size)
+            }
             return m.device.mmioRead(pa &- m.base, size)
         }
         onUnmapped?(pa, false)
@@ -224,6 +231,12 @@ public final class Bus {
             return true
         }
         if let m = findMMIO(pa) {
+            if let l = mmioLock {
+                l.lock()
+                m.device.mmioWrite(pa &- m.base, size, value)
+                l.unlock()
+                return true
+            }
             m.device.mmioWrite(pa &- m.base, size, value)
             return true
         }

@@ -6,45 +6,65 @@ import Foundation
 
 /// Core Local Interruptor: msip, mtimecmp and mtime for hart 0.
 public final class CLINT: MMIODevice {
-    public var msip: UInt32 = 0
-    public var mtimecmp: UInt64 = UInt64.max
+    public var msip: [UInt32]
+    public var mtimecmp: [UInt64]
     public var timeSource: () -> UInt64 = { 0 }
     public var timeWriter: ((UInt64) -> Void)?
-    /// Called when msip or mtimecmp changed.
-    public var changed: (() -> Void)?
+    /// Called with the hart index when its msip or mtimecmp changed.
+    public var changed: ((Int) -> Void)?
 
-    public init() {}
+    public init(harts: Int = 1) {
+        msip = [UInt32](repeating: 0, count: harts)
+        mtimecmp = [UInt64](repeating: UInt64.max, count: harts)
+    }
 
     public func reset() {
-        msip = 0
-        mtimecmp = UInt64.max
+        for i in 0..<msip.count {
+            msip[i] = 0
+            mtimecmp[i] = UInt64.max
+        }
     }
 
     public func mmioRead(_ offset: UInt64, _ size: Int) -> UInt64 {
-        switch offset {
-        case 0x0000: return UInt64(msip)
-        case 0x4000: return size == 8 ? mtimecmp : mtimecmp & 0xFFFF_FFFF
-        case 0x4004: return mtimecmp >> 32
-        case 0xBFF8:
+        let o = Int(offset)
+        if o < 4 * msip.count { return o % 4 == 0 ? UInt64(msip[o / 4]) : 0 }
+        if o >= 0x4000 && o < 0x4000 + 8 * mtimecmp.count {
+            let i = (o - 0x4000) / 8
+            let v = mtimecmp[i]
+            if (o - 0x4000) % 8 == 4 { return v >> 32 }
+            return size == 8 ? v : v & 0xFFFF_FFFF
+        }
+        if o == 0xBFF8 {
             let t = timeSource()
             return size == 8 ? t : t & 0xFFFF_FFFF
-        case 0xBFFC: return timeSource() >> 32
-        default: return 0
         }
+        if o == 0xBFFC { return timeSource() >> 32 }
+        return 0
     }
 
     public func mmioWrite(_ offset: UInt64, _ size: Int, _ value: UInt64) {
-        switch offset {
-        case 0x0000: msip = UInt32(value & 1)
-        case 0x4000:
-            if size == 8 { mtimecmp = value } else { mtimecmp = (mtimecmp & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF) }
-        case 0x4004:
-            mtimecmp = (mtimecmp & 0xFFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32)
-        case 0xBFF8:
-            if size == 8 { timeWriter?(value) }
-        default: break
+        let o = Int(offset)
+        if o < 4 * msip.count {
+            if o % 4 == 0 {
+                msip[o / 4] = UInt32(value & 1)
+                changed?(o / 4)
+            }
+            return
         }
-        changed?()
+        if o >= 0x4000 && o < 0x4000 + 8 * mtimecmp.count {
+            let i = (o - 0x4000) / 8
+            let old = mtimecmp[i]
+            if (o - 0x4000) % 8 == 4 {
+                mtimecmp[i] = (old & 0xFFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32)
+            } else if size == 8 {
+                mtimecmp[i] = value
+            } else {
+                mtimecmp[i] = (old & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF)
+            }
+            changed?(i)
+            return
+        }
+        if o == 0xBFF8 && size == 8 { timeWriter?(value) }
     }
 }
 

@@ -1,26 +1,29 @@
 // PLIC.swift
 // SiFive-compatible Platform-Level Interrupt Controller.
-// Context 0 = hart 0 M-mode, context 1 = hart 0 S-mode.
+// Context 2h = hart h M-mode, context 2h+1 = hart h S-mode.
 
 import Foundation
 
 public final class PLIC: MMIODevice {
     public static let numSources = 96
-    public let contexts = 2
+    public let contexts: Int
 
     private var priority = [UInt32](repeating: 0, count: PLIC.numSources)
     private var level = [Bool](repeating: false, count: PLIC.numSources)
     private var pending = [Bool](repeating: false, count: PLIC.numSources)
     private var claimed = [Bool](repeating: false, count: PLIC.numSources)
     private var enable: [[UInt32]]
-    private var threshold = [UInt32](repeating: 0, count: 2)
+    private var threshold: [UInt32]
 
     /// Called with (context, level) when a context's external interrupt line changes.
     public var output: ((Int, Bool) -> Void)?
-    private var outLevel = [false, false]
+    private var outLevel: [Bool]
 
-    public init() {
-        enable = [[UInt32]](repeating: [UInt32](repeating: 0, count: PLIC.numSources / 32), count: 2)
+    public init(contexts: Int = 2) {
+        self.contexts = contexts
+        threshold = [UInt32](repeating: 0, count: contexts)
+        outLevel = [Bool](repeating: false, count: contexts)
+        enable = [[UInt32]](repeating: [UInt32](repeating: 0, count: PLIC.numSources / 32), count: contexts)
     }
 
     public func reset() {
