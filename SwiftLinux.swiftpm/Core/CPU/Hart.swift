@@ -39,6 +39,15 @@ public final class Hart {
     public let waiter = EventWaiter()
     /// Instructions run by this hart (updated by its own thread).
     public var executed: UInt64 = 0
+    /// Installs a translated block (WebAssembly bytes) and returns its function
+    /// table index, or 0 on failure. Set by the WebAssembly host to enable the JIT.
+    public var jitInstall: ((UnsafeRawPointer, Int) -> UInt32)?
+    /// Context passed to translated blocks.
+    public let jitCtx: UnsafeMutablePointer<JITContext>
+    /// Jump cache for translated blocks (allocated with the first translation).
+    var jitCache: UnsafeMutablePointer<JITCacheEntry>?
+    /// Function index of the dispatcher (0 = not created yet).
+    var jitDispatcher: UInt32 = 0
     // Raw pointers to fields of `s` that other threads access atomically.
     let ipiPtr: UnsafeMutableRawPointer
     let asyncPtr: UnsafeMutableRawPointer
@@ -66,6 +75,8 @@ public final class Hart {
         s = .allocate(capacity: 1)
         s.initialize(to: HartState())
         index = Int(hartID)
+        jitCtx = .allocate(capacity: 1)
+        jitCtx.initialize(to: JITContext(x: x))
         let base = UnsafeMutableRawPointer(s)
         ipiPtr = base + MemoryLayout<HartState>.offset(of: \HartState.ipiPending)!
         asyncPtr = base + MemoryLayout<HartState>.offset(of: \HartState.asyncReq)!
@@ -146,6 +157,7 @@ public final class Hart {
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         s.pointee.decBase = UInt64.max
+        clearJITCache()
         updateContext()
     }
 
@@ -161,6 +173,14 @@ public final class Hart {
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         s.pointee.decBase = UInt64.max
+        clearJITCache()
+    }
+
+    /// Forget all jump cache entries (translations or mappings changed).
+    @inline(__always) func clearJITCache() {
+        if let c = jitCache {
+            memset(UnsafeMutableRawPointer(c), 0xFF, JITCache.count * MemoryLayout<JITCacheEntry>.stride)
+        }
     }
 
     /// Recompute which TLB sets are active (after priv/satp/mstatus changes).

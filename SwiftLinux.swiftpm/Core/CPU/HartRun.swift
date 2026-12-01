@@ -6,6 +6,9 @@
 
 import Foundation
 
+/// Signature of a translated block: JITContext* -> instructions executed.
+public typealias JITBlockFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
+
 /// Operand accessors for the slot being executed.
 extension UnsafeMutablePointer where Pointee == DInst {
     @inline(__always) var rd: Int { return Int(truncatingIfNeeded: pointee.rd) }
@@ -68,6 +71,41 @@ extension Hart {
                 continue
             }
             var slot = page + Int(truncatingIfNeeded: off0 &>> 1)
+            #if arch(wasm32)
+            if let jt = s.pointee.decJit {
+                let ji = Int(truncatingIfNeeded: off0 &>> 1)
+                let v = jt[ji]
+                if v >= 0x8000_0000, jitDispatcher != 0, let cache = jitCache {
+                    // Translated code for this entry point: remember it in the
+                    // jump cache and let the dispatcher chain blocks from here.
+                    let ctx = jitCtx
+                    let priv = UInt32(truncatingIfNeeded: s.pointee.priv)
+                    let ce = cache + Int(truncatingIfNeeded: (pc &>> 1) & UInt64(JITCache.count - 1))
+                    ce.pointee.pc = pc
+                    ce.pointee.fn = v & 0x7FFF_FFFF
+                    ce.pointee.priv = priv
+                    ctx.pointee.rTLB = rTLB
+                    ctx.pointee.wTLB = wTLB
+                    ctx.pointee.budget = Int32(truncatingIfNeeded: min(count &- n, 1 << 30))
+                    ctx.pointee.pc = pc
+                    ctx.pointee.priv = priv
+                    ctx.pointee.cache = cache
+                    let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
+                    let done = Int(fn(UnsafeMutableRawPointer(ctx)))
+                    if done > 0 {
+                        n &+= done
+                        pc = ctx.pointee.pc
+                        continue run
+                    }
+                    // Left before its first instruction (TLB miss): interpret it.
+                } else if v < Hart.jitThreshold {
+                    jt[ji] = v &+ 1
+                } else if v == Hart.jitThreshold {
+                    jt[ji] = compileBlock(page, ji)
+                    continue run
+                }
+            }
+            #endif
             // Straight-line code: walk the slots without recomputing them from
             // pc. Control transfers, page ends and slow paths restart `run`.
             step: while true {
@@ -949,6 +987,31 @@ extension Hart {
             writeS(rd, r); raiseFlags(fl)
         }
         setFSDirty()
+    }
+
+    /// Entry points run this many times before they are translated.
+    static let jitThreshold: UInt32 = 100
+    /// Marker for entry points that cannot be translated.
+    static let jitNever: UInt32 = 0x7FFF_FFFF
+
+    /// Translate the code starting at `index` of the current decoded page.
+    func compileBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int) -> UInt32 {
+        guard let install = jitInstall else { return Hart.jitNever }
+        if jitDispatcher == 0 {
+            let d = BlockTranslator.dispatcherModule()
+            let fn = d.withUnsafeBytes { install($0.baseAddress!, $0.count) }
+            if fn == 0 { return Hart.jitNever }
+            jitDispatcher = fn
+            let c = UnsafeMutablePointer<JITCacheEntry>.allocate(capacity: JITCache.count)
+            c.initialize(repeating: JITCacheEntry(), count: JITCache.count)
+            jitCache = c
+        }
+        guard let bytes = BlockTranslator.translate(slots: page, start: index, decode: { i in
+            self.decodeSlot(page + i, page)
+        }) else { return Hart.jitNever }
+        let fn = bytes.withUnsafeBytes { install($0.baseAddress!, $0.count) }
+        if fn == 0 || fn >= 0x8000_0000 { return Hart.jitNever }
+        return fn | 0x8000_0000
     }
 
     /// AMO on a host pointer. Returns false for an unknown operation.

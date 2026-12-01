@@ -151,6 +151,8 @@ public struct HartState {
     public var decBase: UInt64 = UInt64.max
     public var decPage: UnsafeMutablePointer<DInst>? = nil
     public var decHost: UnsafeMutableRawPointer? = nil
+    /// JIT state of the current decoded page (WebAssembly builds).
+    public var decJit: UnsafeMutablePointer<UInt32>? = nil
 
     // Active TLB sets for the current translation context
     public var rTLB: UnsafeMutablePointer<TLBEntry>? = nil
