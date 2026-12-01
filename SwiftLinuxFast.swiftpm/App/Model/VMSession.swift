@@ -58,6 +58,7 @@ final class VMSession: ObservableObject {
         guard machine == nil else { return }
         var mc = MachineConfig()
         mc.memoryMB = config.memoryMB
+        mc.cpus = config.cpuCount
         mc.disks = config.disks.map {
             DiskConfig(path: folder.appendingPathComponent($0.fileName).path, readOnly: $0.readOnly, isCDROM: $0.isCDROM)
         }

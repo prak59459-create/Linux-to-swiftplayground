@@ -1,5 +1,7 @@
 // Machine.swift
-// The virtual machine: a QEMU "virt"-like RISC-V board with one RV64GC hart.
+// The virtual machine: a QEMU "virt"-like RISC-V board with RV64GC harts.
+// Every hart runs on its own host thread; hart 0's thread also services the
+// devices (network, console, input from the app).
 
 import Foundation
 
@@ -57,17 +59,27 @@ public struct MachineConfig {
     public var sharedFolder: String? = nil
     public var nvramPath: String? = nil
     public var extraCmdline: String = ""
+    /// Number of virtual CPUs (harts). Each runs on its own host thread.
+    public var cpus: Int = 1
     public init() {}
 }
 
 public final class Machine {
     public let config: MachineConfig
     public let bus = Bus()
-    public let hart: Hart
+    /// All harts; hart 0 boots the machine.
+    public let harts: [Hart]
+    /// The boot hart.
+    public var hart: Hart { return harts[0] }
+    public var cpuCount: Int { return harts.count }
+    /// More than one hart: devices are protected by `ioLock`.
+    public let smp: Bool
+    /// Serializes device access when several harts run.
+    let ioLock = NSRecursiveLock()
     public let ram: MemoryRegion
     public let uart = UART16550()
-    public let plic = PLIC()
-    public let clint = CLINT()
+    public let plic: PLIC
+    public let clint: CLINT
     public let rtc = GoldfishRTC()
     public let testDev = SiFiveTest()
     public private(set) var sbi: SBI!
@@ -94,7 +106,13 @@ public final class Machine {
     private var thread: Thread?
     private let lock = NSLock()
     private var posted: [() -> Void] = []
-    private let waiter = EventWaiter()
+    private var waiter: EventWaiter { return harts[0].waiter }
+    private let consoleLock = NSLock()
+    // Parking of secondary harts (reset, pause, power off)
+    private let parkCond = NSCondition()
+    private var parkRequested = false
+    private var parkedCount = 0
+    private var secondaryRunning = 0
     private var stopRequested = false
     private var pauseRequested = false
     private var rebootRequested = false
@@ -103,7 +121,12 @@ public final class Machine {
     private var idleRequestMs: Int32 = -1
     private var lastConsoleFlush: UInt64 = 0
     private let bootNs: UInt64
-    public private(set) var instructionsExecuted: UInt64 = 0
+    /// Instructions run by all harts.
+    public var instructionsExecuted: UInt64 {
+        var n: UInt64 = 0
+        for h in harts { n &+= h.executed }
+        return n
+    }
     /// Instructions per second measured over the last second.
     public private(set) var mips: Double = 0
     private var mipsWindowStart: UInt64 = 0
@@ -119,7 +142,16 @@ public final class Machine {
         let ramSize = UInt64(max(64, config.memoryMB)) * 1024 * 1024
         ram = MemoryRegion(base: MemMap.ramBase, size: ramSize)
         bus.addRAM(ram)
-        hart = Hart(bus: bus)
+        var n = max(1, min(8, config.cpus))
+        if case .firmware = config.boot { n = 1 }     // M-mode firmware: single hart
+        var hs = [Hart]()
+        for i in 0..<n { hs.append(Hart(bus: bus, hartID: UInt64(i))) }
+        harts = hs
+        smp = n > 1
+        for h in hs { h.smp = n > 1 }
+        plic = PLIC(contexts: 2 * n)
+        clint = CLINT(harts: n)
+        if n > 1 { bus.mmioLock = ioLock }
         sbi = SBI(machine: self)
         setupDevices()
         try setupVirtio()
@@ -136,7 +168,7 @@ public final class Machine {
 
     private func setupDevices() {
         let t: () -> UInt64 = { [unowned self] in self.mtime() }
-        hart.timeSource = t
+        for h in harts { h.timeSource = t }
         clint.timeSource = t
         bus.map(testDev, base: MemMap.testBase, size: 0x1000)
         bus.map(rtc, base: MemMap.rtcBase, size: 0x1000)
@@ -147,20 +179,26 @@ public final class Machine {
         bus.gateSize = MemMap.gateSize
 
         plic.output = { [unowned self] ctx, level in
-            self.hart.setHardwareIRQ(ctx == 0 ? IRQ.MEIP : IRQ.SEIP, level)
+            let h = self.harts[ctx / 2]
+            h.setExternalIRQ(ctx % 2 == 0 ? IRQ.MEIP : IRQ.SEIP, level)
         }
         uart.irq = { [unowned self] level in self.plic.setIRQ(MemMap.uartIRQ, level) }
         uart.output = { [unowned self] b in self.consoleWrite([b]) }
         rtc.irq = { [unowned self] level in self.plic.setIRQ(MemMap.rtcIRQ, level) }
-        clint.changed = { [unowned self] in self.updateTimers() }
+        clint.changed = { [unowned self] i in
+            // Only the hart's own thread updates its timer bits.
+            if i < self.harts.count { self.harts[i].s.pointee.breakBatch = true; self.harts[i].waiter.wake() }
+        }
         testDev.onPowerOff = { [unowned self] in self.requestPowerOff() }
         testDev.onReset = { [unowned self] in self.requestReboot() }
-        hart.ecallHook = { [unowned self] h in self.sbi.handle(h) }
-        hart.gateHook = { [unowned self] h, pa in
-            if let fw = self.firmware { fw.gate(h, pa) } else { h.raiseException(Cause.instAccessFault, h.s.pointee.pc) }
-        }
-        hart.machineTrapHook = { [unowned self] _, cause, tval, pc in
-            self.log(String(format: "unexpected M-mode trap cause=%llx tval=%llx pc=%llx", cause, tval, pc))
+        for h in harts {
+            h.ecallHook = { [unowned self] h in self.sbi.handle(h) }
+            h.gateHook = { [unowned self] h, pa in
+                if let fw = self.firmware { fw.gate(h, pa) } else { h.raiseException(Cause.instAccessFault, h.s.pointee.pc) }
+            }
+            h.machineTrapHook = { [unowned self] _, cause, tval, pc in
+                self.log(String(format: "unexpected M-mode trap cause=%llx tval=%llx pc=%llx", cause, tval, pc))
+            }
         }
         if let d = config.display {
             let size = UInt64(d.width * d.height * 4 + 4095) & ~UInt64(4095)
@@ -222,18 +260,31 @@ public final class Machine {
 
     // MARK: - Console
 
-    /// Guest -> host console bytes (emulator thread).
+    /// Guest -> host console bytes (any hart thread).
     public func consoleWrite(_ bytes: [UInt8]) {
+        consoleLock.lock()
         consoleBuffer.append(contentsOf: bytes)
-        if consoleBuffer.count >= 4096 { flushConsole() }
+        let full = consoleBuffer.count >= 4096
+        consoleLock.unlock()
+        if full { flushConsole() }
     }
 
     func flushConsole() {
-        if consoleBuffer.isEmpty { return }
+        consoleLock.lock()
+        if consoleBuffer.isEmpty { consoleLock.unlock(); return }
         let out = consoleBuffer
         consoleBuffer.removeAll(keepingCapacity: true)
         lastConsoleFlush = Machine.monotonicNs()
+        consoleLock.unlock()
         onConsoleOutput?(out)
+    }
+
+    /// Run device code: holds the I/O lock when several harts run.
+    @inline(__always) func withDevices<T>(_ body: () throws -> T) rethrows -> T {
+        if !smp { return try body() }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        return try body()
     }
 
     /// Pending console input not yet delivered to the UART.
@@ -299,11 +350,13 @@ public final class Machine {
     public func requestPowerOff() {
         powerOffRequested = true
         hart.s.pointee.breakBatch = true
+        waiter.wake()
     }
 
     public func requestReboot() {
         rebootRequested = true
         hart.s.pointee.breakBatch = true
+        waiter.wake()
     }
 
     /// Start (or resume) execution on a background thread.
@@ -330,10 +383,13 @@ public final class Machine {
         post { [unowned self] in self.pauseRequested = false }
     }
 
-    /// Stop the emulator thread (hard power off).
+    /// Stop the emulator threads (hard power off).
     public func stop() {
         stopRequested = true
-        waiter.wake()
+        for h in harts { h.waiter.wake() }
+        parkCond.lock()
+        parkCond.broadcast()
+        parkCond.unlock()
     }
 
     public func reboot() {
@@ -345,8 +401,16 @@ public final class Machine {
     /// Reset all state and load the boot payload.
     public func reset() throws {
         ram.clear()
+        bus.resetCodeTracking()
         if let v = vram { memset(v.host, 0, Int(v.size)) }
-        hart.reset(pc: MemMap.ramBase)
+        for h in harts {
+            h.s.pointee.ipiPending = 0
+            h.s.pointee.asyncReq = 0
+            h.s.pointee.doneSeq = h.s.pointee.reqSeq
+            h.s.pointee.hwipExt = 0
+            h.s.pointee.hsmState = h.index == 0 ? HartRunState.started : HartRunState.stopped
+            h.reset(pc: MemMap.ramBase)
+        }
         uart.reset()
         plic.reset()
         clint.reset()
@@ -366,7 +430,7 @@ public final class Machine {
 
     private func threadMain() {
         do {
-            try reset()
+            try withDevices { try reset() }
         } catch {
             log("boot failed: \(error)")
             consoleWrite(Array("\r\n[SwiftVM] boot failed: \(error)\r\n".utf8))
@@ -376,10 +440,14 @@ public final class Machine {
             return
         }
         setPower(.running)
+        startSecondaryThreads()
         mipsWindowStart = Machine.monotonicNs()
+        var mipsWindowBase = instructionsExecuted
         var lastPoll: UInt64 = 0
+        let h = hart
+        let hs = h.s
         while !stopRequested {
-            drainPosted()
+            withDevices { drainPosted() }
             if powerOffRequested {
                 powerOffRequested = false
                 break
@@ -387,67 +455,194 @@ public final class Machine {
             if rebootRequested {
                 rebootRequested = false
                 flushConsole()
-                do { try reset() } catch {
-                    log("reboot failed: \(error)")
-                    break
+                parkSecondaries()
+                var ok = true
+                withDevices {
+                    do { try reset() } catch {
+                        log("reboot failed: \(error)")
+                        ok = false
+                    }
                 }
+                unparkSecondaries()
+                if !ok { break }
                 continue
             }
             if pauseRequested {
-                if powerState != .paused { flushConsole(); setPower(.paused) }
+                if powerState != .paused {
+                    flushConsole()
+                    parkSecondaries()
+                    setPower(.paused)
+                }
                 waiter.wait(timeoutMs: 100, extra: nil)
                 continue
             } else if powerState == .paused {
+                unparkSecondaries()
                 setPower(.running)
             }
-            feedUART()
+            withDevices { feedUART() }
 
-            let hs = hart.s
-            if hs.pointee.wfi {
-                updateTimers()
-                if hart.pendingBits != 0 {
+            h.serviceRemote()
+            let stopped = h.runState == HartRunState.stopped
+            if hs.pointee.wfi || stopped {
+                updateTimers(h)
+                if !stopped && h.pendingBits != 0 {
                     hs.pointee.wfi = false
                 } else {
                     flushConsole()
-                    let timeout = msUntilNextTimer()
+                    let timeout = stopped ? 50 : msUntilNextTimer(h)
                     if let n = nat {
-                        n.poll(timeoutMs: timeout, waiter: waiter)
-                    } else {
+                        if smp {
+                            let fds = withDevices { n.waitDescriptors() }
+                            if !h.hasRemoteWork { waiter.wait(timeoutMs: timeout, extra: fds) }
+                            withDevices { n.poll(timeoutMs: 0, waiter: nil) }
+                        } else {
+                            n.poll(timeoutMs: timeout, waiter: waiter)
+                        }
+                    } else if !h.hasRemoteWork {
                         waiter.wait(timeoutMs: timeout, extra: nil)
                     }
-                    updateTimers()
+                    updateTimers(h)
                     continue
                 }
             }
 
-            let n = hart.execute(16384)
-            instructionsExecuted &+= UInt64(n)
+            let n = h.execute(16384)
+            h.executed &+= UInt64(n)
             if idleRequestMs >= 0 {
                 let ms = idleRequestMs
                 idleRequestMs = -1
                 flushConsole()
                 waiter.wait(timeoutMs: ms, extra: nil)
             }
-            mipsWindowCount &+= UInt64(n)
-            updateTimers()
-            hart.checkInterrupts()
+            updateTimers(h)
+            h.serviceRemote()
+            h.checkInterrupts()
 
             let now = Machine.monotonicNs()
             if now &- lastPoll > 2_000_000 {
                 lastPoll = now
-                if let n = nat { n.poll(timeoutMs: 0, waiter: nil) }
+                if let n = nat { withDevices { n.poll(timeoutMs: 0, waiter: nil) } }
                 if now &- lastConsoleFlush > 15_000_000 { flushConsole() }
                 if now &- mipsWindowStart > 1_000_000_000 {
-                    mips = Double(mipsWindowCount) / (Double(now &- mipsWindowStart) / 1e9) / 1e6
+                    let total = instructionsExecuted
+                    mips = Double(total &- mipsWindowBase) / (Double(now &- mipsWindowStart) / 1e9) / 1e6
                     mipsWindowStart = now
-                    mipsWindowCount = 0
+                    mipsWindowBase = total
                 }
             }
         }
         flushConsole()
+        stopSecondaryThreads()
         thread = nil
         // Must be the last thing the thread does: observers may release the machine.
         setPower(.poweredOff)
+    }
+
+    // MARK: - Secondary harts
+
+    private func startSecondaryThreads() {
+        if harts.count < 2 { return }
+        parkCond.lock()
+        secondaryRunning = harts.count - 1
+        parkCond.unlock()
+        for h in harts.dropFirst() {
+            let t = Thread { self.secondaryMain(h) }
+            t.stackSize = 4 << 20
+            t.name = "riscv-hart\(h.index)"
+            t.qualityOfService = .userInitiated
+            t.start()
+        }
+    }
+
+    /// Stop all secondary threads and wait for them to finish.
+    private func stopSecondaryThreads() {
+        if harts.count < 2 { return }
+        stopRequested = true
+        for h in harts.dropFirst() { h.s.pointee.breakBatch = true; h.waiter.wake() }
+        parkCond.lock()
+        parkCond.broadcast()
+        let deadline = Date().addingTimeInterval(3)
+        while secondaryRunning > 0 && Date() < deadline {
+            _ = parkCond.wait(until: Date().addingTimeInterval(0.05))
+        }
+        parkCond.unlock()
+    }
+
+    /// Bring all secondary harts to a halt (they wait until unparked).
+    private func parkSecondaries() {
+        if harts.count < 2 { return }
+        parkCond.lock()
+        parkRequested = true
+        parkCond.unlock()
+        let deadline = Date().addingTimeInterval(3)
+        while true {
+            for h in harts.dropFirst() { h.s.pointee.breakBatch = true; h.waiter.wake() }
+            parkCond.lock()
+            let done = parkedCount >= secondaryRunning
+            if !done { _ = parkCond.wait(until: Date().addingTimeInterval(0.01)) }
+            parkCond.unlock()
+            if done || Date() > deadline { break }
+        }
+    }
+
+    private func unparkSecondaries() {
+        if harts.count < 2 { return }
+        parkCond.lock()
+        parkRequested = false
+        parkCond.broadcast()
+        parkCond.unlock()
+    }
+
+    private func parkIfRequested() {
+        parkCond.lock()
+        if parkRequested && !stopRequested {
+            parkedCount += 1
+            parkCond.broadcast()
+            while parkRequested && !stopRequested {
+                _ = parkCond.wait(until: Date().addingTimeInterval(0.1))
+            }
+            parkedCount -= 1
+        }
+        parkCond.unlock()
+    }
+
+    /// Run loop of harts 1...n-1. They start stopped and are started by the
+    /// guest through the SBI hart state management extension.
+    private func secondaryMain(_ h: Hart) {
+        let hs = h.s
+        while !stopRequested {
+            if parkRequested { parkIfRequested(); continue }
+            h.serviceRemote()
+            let st = h.runState
+            if st == HartRunState.startPending {
+                let pc = hs.pointee.startAddr, opaque = hs.pointee.startOpaque
+                h.reset(pc: pc)
+                prepareSupervisorEntry(hart: h, pc: pc, a0: UInt64(h.index), a1: opaque)
+                h.runState = HartRunState.started
+                continue
+            }
+            if st != HartRunState.started {
+                if !h.hasRemoteWork { h.waiter.wait(timeoutMs: 100, extra: nil) }
+                continue
+            }
+            if hs.pointee.wfi {
+                updateTimers(h)
+                if h.pendingBits != 0 { hs.pointee.wfi = false; continue }
+                if h.hasRemoteWork { continue }
+                h.waiter.wait(timeoutMs: msUntilNextTimer(h), extra: nil)
+                updateTimers(h)
+                continue
+            }
+            let n = h.execute(16384)
+            h.executed &+= UInt64(n)
+            updateTimers(h)
+            h.serviceRemote()
+            h.checkInterrupts()
+        }
+        parkCond.lock()
+        secondaryRunning -= 1
+        parkCond.broadcast()
+        parkCond.unlock()
     }
 
     private func setPower(_ st: PowerState) {
@@ -455,27 +650,31 @@ public final class Machine {
         onPowerStateChange?(st)
     }
 
-    /// Update timer interrupt lines from the current time.
-    public func updateTimers() {
+    /// Update a hart's timer interrupt lines from the current time (its own thread).
+    public func updateTimers(_ h: Hart) {
         let t = mtime()
-        let hs = hart.s
-        hart.setHardwareIRQ(IRQ.MTIP, t >= clint.mtimecmp)
-        hart.setHardwareIRQ(IRQ.MSIP, clint.msip != 0)
+        let hs = h.s
+        let i = h.index
+        h.setHardwareIRQ(IRQ.MTIP, t >= clint.mtimecmp[i])
+        h.setHardwareIRQ(IRQ.MSIP, clint.msip[i] != 0)
         if (hs.pointee.menvcfg >> 63) != 0 {
-            hart.setHardwareIRQ(IRQ.STIP, t >= hs.pointee.stimecmp)
+            h.setHardwareIRQ(IRQ.STIP, t >= hs.pointee.stimecmp)
         }
-        if hart.hleSBI && t >= hs.pointee.sbiTimecmp && (hs.pointee.mip & IRQ.STIP) == 0 {
+        if h.hleSBI && t >= hs.pointee.sbiTimecmp && (hs.pointee.mip & IRQ.STIP) == 0 {
             hs.pointee.mip |= IRQ.STIP
             hs.pointee.sbiTimecmp = UInt64.max
             hs.pointee.breakBatch = true
         }
     }
 
-    private func msUntilNextTimer() -> Int32 {
-        let hs = hart.s
-        var next = clint.mtimecmp
+    /// Boot hart timers (kept for callers outside the run loop).
+    public func updateTimers() { updateTimers(hart) }
+
+    private func msUntilNextTimer(_ h: Hart) -> Int32 {
+        let hs = h.s
+        var next = clint.mtimecmp[h.index]
         if (hs.pointee.menvcfg >> 63) != 0 { next = min(next, hs.pointee.stimecmp) }
-        if hart.hleSBI { next = min(next, hs.pointee.sbiTimecmp) }
+        if h.hleSBI { next = min(next, hs.pointee.sbiTimecmp) }
         let now = mtime()
         if next <= now { return 0 }
         let ticks = next - now
@@ -516,22 +715,30 @@ public final class Machine {
         cpus.prop("#address-cells", u32: 1)
         cpus.prop("#size-cells", u32: 0)
         cpus.prop("timebase-frequency", u32: 10_000_000)
-        let cpu = cpus.child("cpu@0")
-        cpu.prop("device_type", "cpu")
-        cpu.prop("reg", u32: 0)
-        cpu.prop("status", "okay")
-        cpu.prop("compatible", "riscv")
-        cpu.prop("riscv,isa", "rv64imafdc_zicntr_zicsr_zifencei_zihintpause_zba_zbb_zbc_zbs_zicond_zicboz_sstc")
-        cpu.prop("riscv,isa-base", "rv64i")
-        cpu.prop("riscv,isa-extensions", strings: ["i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei",
-                                                    "zihintpause", "zba", "zbb", "zbc", "zbs", "zicond", "zicboz", "sstc"])
-        cpu.prop("riscv,cboz-block-size", u32: 64)
-        cpu.prop("mmu-type", "riscv,sv39")
-        let intc = cpu.child("interrupt-controller")
-        intc.prop("#interrupt-cells", u32: 1)
-        intc.prop("interrupt-controller")
-        intc.prop("compatible", "riscv,cpu-intc")
-        intc.prop("phandle", u32: 1)
+        var clintIRQs = [UInt32]()
+        var plicIRQs = [UInt32]()
+        for h in harts {
+            // Interrupt controller phandles: 1 for hart 0, 100 + n for the others.
+            let ph: UInt32 = h.index == 0 ? 1 : UInt32(100 + h.index)
+            let cpu = cpus.child("cpu@\(h.index)")
+            cpu.prop("device_type", "cpu")
+            cpu.prop("reg", u32: UInt32(h.index))
+            cpu.prop("status", "okay")
+            cpu.prop("compatible", "riscv")
+            cpu.prop("riscv,isa", "rv64imafdc_zicntr_zicsr_zifencei_zihintpause_zba_zbb_zbc_zbs_zicond_zicboz_sstc")
+            cpu.prop("riscv,isa-base", "rv64i")
+            cpu.prop("riscv,isa-extensions", strings: ["i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei",
+                                                        "zihintpause", "zba", "zbb", "zbc", "zbs", "zicond", "zicboz", "sstc"])
+            cpu.prop("riscv,cboz-block-size", u32: 64)
+            cpu.prop("mmu-type", "riscv,sv39")
+            let intc = cpu.child("interrupt-controller")
+            intc.prop("#interrupt-cells", u32: 1)
+            intc.prop("interrupt-controller")
+            intc.prop("compatible", "riscv,cpu-intc")
+            intc.prop("phandle", u32: ph)
+            clintIRQs += [ph, 3, ph, 7]
+            plicIRQs += [ph, 11, ph, 9]
+        }
 
         let soc = root.child("soc")
         soc.prop("#address-cells", u32: 2)
@@ -542,7 +749,7 @@ public final class Machine {
         let clintNode = soc.child("clint@2000000")
         clintNode.prop("compatible", strings: ["sifive,clint0", "riscv,clint0"])
         clintNode.reg(MemMap.clintBase, 0x10000)
-        clintNode.prop("interrupts-extended", u32: [1, 3, 1, 7])
+        clintNode.prop("interrupts-extended", u32: clintIRQs)
 
         let plicNode = soc.child("plic@c000000")
         plicNode.prop("compatible", strings: ["sifive,plic-1.0.0", "riscv,plic0"])
@@ -550,7 +757,7 @@ public final class Machine {
         plicNode.prop("#interrupt-cells", u32: 1)
         plicNode.prop("#address-cells", u32: 0)
         plicNode.prop("interrupt-controller")
-        plicNode.prop("interrupts-extended", u32: [1, 11, 1, 9])
+        plicNode.prop("interrupts-extended", u32: plicIRQs)
         plicNode.prop("riscv,ndev", u32: UInt32(PLIC.numSources - 1))
         plicNode.prop("phandle", u32: 2)
 
@@ -613,6 +820,10 @@ public final class Machine {
 
     /// Configure the emulated M-mode state for an S-mode payload (HLE SBI).
     public func prepareSupervisorEntry(pc: UInt64, a0: UInt64, a1: UInt64) {
+        prepareSupervisorEntry(hart: hart, pc: pc, a0: a0, a1: a1)
+    }
+
+    public func prepareSupervisorEntry(hart: Hart, pc: UInt64, a0: UInt64, a1: UInt64) {
         let s = hart.s
         hart.hleSBI = true
         s.pointee.priv = Priv.S

@@ -107,6 +107,7 @@ extension UEFIFirmware {
         if write && d.readOnly { return EFIStatus.writeProtected }
         let pa = phys(buf)
         if let p = bus.hostPointer(pa, length: UInt64(count)) {
+            if !write { bus.noteWrite(pa, count) }
             let ok = write ? d.storage.write(d.offset + offset, p, count) : d.storage.read(d.offset + offset, p, count)
             return ok ? EFIStatus.success : EFIStatus.deviceError
         }
