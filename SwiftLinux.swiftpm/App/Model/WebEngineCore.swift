@@ -61,18 +61,19 @@ class WebEngineCore: RemoteEngine {
             nat = n
         }
         onState?(.starting)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = WebEngineCore.preparedWasm()
-            DispatchQueue.main.async {
-                guard let self = self, !self.finished else { return }
-                switch result {
-                case .success(let url):
-                    self.wasmURL = url
-                    self.openTransport()
-                case .failure(let error):
-                    self.fail("JITエンジンを準備できません: \(error.localizedDescription)")
-                }
+        let prepared: (Result<URL, Error>) -> Void = { [weak self] result in
+            guard let self = self, !self.finished else { return }
+            switch result {
+            case .success(let url):
+                self.wasmURL = url
+                self.openTransport()
+            case .failure(let error):
+                self.fail("JITエンジンを準備できません: \(error.localizedDescription)")
             }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = WebEngineCore.preparedWasm()
+            DispatchQueue.main.async { prepared(result) }
         }
     }
 
