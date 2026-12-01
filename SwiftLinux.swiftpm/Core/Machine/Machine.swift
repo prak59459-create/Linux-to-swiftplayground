@@ -345,6 +345,7 @@ public final class Machine {
     /// Reset all state and load the boot payload.
     public func reset() throws {
         ram.clear()
+        bus.resetCodeTracking()
         if let v = vram { memset(v.host, 0, Int(v.size)) }
         hart.reset(pc: MemMap.ramBase)
         uart.reset()

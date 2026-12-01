@@ -130,6 +130,12 @@ public struct HartState {
     public var fetchBase: UInt64 = UInt64.max
     public var fetchHost: UnsafeMutableRawPointer? = nil
 
+    // Current page of the decoded-instruction cache
+    /// Virtual address of the current decoded page (UInt64.max = none).
+    public var decBase: UInt64 = UInt64.max
+    public var decPage: UnsafeMutablePointer<DInst>? = nil
+    public var decHost: UnsafeMutableRawPointer? = nil
+
     // Active TLB sets for the current translation context
     public var rTLB: UnsafeMutablePointer<TLBEntry>? = nil
     public var wTLB: UnsafeMutablePointer<TLBEntry>? = nil

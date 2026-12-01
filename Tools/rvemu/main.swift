@@ -240,6 +240,21 @@ if ProcessInfo.processInfo.environment["RVPROF"] != nil {
     }.start()
 }
 machine.start()
+if ProcessInfo.processInfo.environment["RVMIPS"] != nil {
+    // Print the emulator speed once per second (for benchmarking).
+    Thread {
+        var last = machine.instructionsExecuted
+        var lastT = Date()
+        while true {
+            Thread.sleep(forTimeInterval: 1)
+            let n = machine.instructionsExecuted
+            let t = Date()
+            fputs(String(format: "[mips] %.1f\n", Double(n &- last) / t.timeIntervalSince(lastT) / 1e6), stderr)
+            last = n
+            lastT = t
+        }
+    }.start()
+}
 // stdin passthrough
 let stdinThread = Thread {
     var buf = [UInt8](repeating: 0, count: 256)

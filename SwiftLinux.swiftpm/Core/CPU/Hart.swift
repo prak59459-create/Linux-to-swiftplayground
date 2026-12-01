@@ -20,6 +20,10 @@ public final class Hart {
     static let fetchSets = 3     // U, S, physical
     let tlb: UnsafeMutablePointer<TLBEntry>
     let tlbCount: Int
+    /// Decoded-instruction cache (see Decoded.swift).
+    let decoded: UnsafeMutablePointer<DecodedPage>
+    /// This hart's bit in `Bus.codeFlags`.
+    let codeBit: UInt8
 
     /// Physical memory protection registers (stored, not enforced).
     var pmpcfg = [UInt64](repeating: 0, count: 16)
@@ -40,8 +44,9 @@ public final class Hart {
 
     public init(bus: Bus, hartID: UInt64 = 0) {
         self.bus = bus
-        x = .allocate(capacity: 32)
-        x.initialize(repeating: 0, count: 32)
+        // x[32] is a scratch register that absorbs writes to x0.
+        x = .allocate(capacity: 34)
+        x.initialize(repeating: 0, count: 34)
         f = .allocate(capacity: 32)
         f.initialize(repeating: 0, count: 32)
         s = .allocate(capacity: 1)
@@ -49,6 +54,9 @@ public final class Hart {
         tlbCount = (Hart.dataSets * 2 + Hart.fetchSets) * Hart.tlbSize
         tlb = .allocate(capacity: tlbCount)
         tlb.initialize(repeating: TLBEntry(tag: UInt64.max, host: nil), count: tlbCount)
+        decoded = .allocate(capacity: Hart.decodedPageCount)
+        decoded.initialize(repeating: DecodedPage(), count: Hart.decodedPageCount)
+        codeBit = UInt8(truncatingIfNeeded: 1 << Int(hartID & 7))
         s.pointee.mhartid = hartID
         reset(pc: 0x1000)
     }
@@ -58,6 +66,12 @@ public final class Hart {
         f.deallocate()
         s.deallocate()
         tlb.deallocate()
+        var i = 0
+        while i < Hart.decodedPageCount {
+            if let sl = decoded[i].slots { sl.deallocate() }
+            i += 1
+        }
+        decoded.deallocate()
     }
 
     /// Reset architectural state.
@@ -79,6 +93,7 @@ public final class Hart {
         pmpcfg = [UInt64](repeating: 0, count: 16)
         pmpaddr = [UInt64](repeating: 0, count: 64)
         flushTLB()
+        flushDecodedCode()
     }
 
     // MARK: - TLB management
@@ -98,6 +113,7 @@ public final class Hart {
         memset(p, 0xFF, tlbCount * MemoryLayout<TLBEntry>.stride)
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
+        s.pointee.decBase = UInt64.max
         updateContext()
     }
 
@@ -112,6 +128,7 @@ public final class Hart {
         }
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
+        s.pointee.decBase = UInt64.max
     }
 
     /// Recompute which TLB sets are active (after priv/satp/mstatus changes).
@@ -145,6 +162,7 @@ public final class Hart {
         s.pointee.wTLB = dataSet(set, write: true)
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
+        s.pointee.decBase = UInt64.max
     }
 
     // MARK: - Address translation
@@ -371,9 +389,18 @@ public final class Hart {
         }
         guard let pa = translate(va, Hart.accStore) else { return false }
         if let hp = bus.hostPointer(pa), bus.isWritableRAM(pa) {
-            let e = wEntry(va)
-            e.pointee.tag = va &>> 12
-            e.pointee.host = hp - Int(truncatingIfNeeded: pa & 0xFFF)
+            let page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
+            var cacheable = true
+            let ppn = ramPageNumber(page)
+            if ppn >= 0 && (bus.codeFlags[ppn] & codeBit) != 0 {
+                // The page holds decoded instructions of this hart.
+                cacheable = storeToCodePage(page, ppn, Int(truncatingIfNeeded: pa & 0xFFF), size)
+            }
+            if cacheable {
+                let e = wEntry(va)
+                e.pointee.tag = va &>> 12
+                e.pointee.host = page
+            }
             switch size {
             case 1: hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self)
             case 2: hp.assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: v)

@@ -89,11 +89,62 @@ public final class Bus {
     /// Called when a MMIO access touches an unmapped address (for debugging).
     public var onUnmapped: ((UInt64, Bool) -> Void)?
 
+    /// Per main-RAM page: bit h set when hart h has decoded instructions from it.
+    public private(set) var codeFlags: UnsafeMutablePointer<UInt8> = Bus.noFlags
+    /// Per main-RAM page: incremented when the page is rewritten by a device or
+    /// the firmware, which invalidates instructions decoded from it.
+    public private(set) var codeGen: UnsafeMutablePointer<UInt32> = Bus.noGens
+    public private(set) var ramPages = 0
+    static let noFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    static let noGens = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
+
     public init() {}
 
+    deinit {
+        if ramPages > 0 {
+            codeFlags.deallocate()
+            codeGen.deallocate()
+        }
+    }
+
     public func addRAM(_ region: MemoryRegion) {
-        if ram == nil { ram = region }
+        if ram == nil {
+            ram = region
+            ramPages = Int(region.size >> 12)
+            codeFlags = .allocate(capacity: ramPages)
+            codeFlags.initialize(repeating: 0, count: ramPages)
+            codeGen = .allocate(capacity: ramPages)
+            codeGen.initialize(repeating: 0, count: ramPages)
+        }
         regions.append(region)
+    }
+
+    /// Note that guest memory was written by something other than a CPU store
+    /// (DMA, firmware, loaders): decoded instructions from it become stale.
+    public func noteWrite(_ pa: UInt64, _ length: Int) {
+        guard let r = ram, length > 0 else { return }
+        let off = pa &- r.base
+        if off >= r.size { return }
+        var end = off &+ UInt64(length)
+        if end > r.size || end < off { end = r.size }
+        var p = Int(off >> 12)
+        let last = Int((end &- 1) >> 12)
+        while p <= last {
+            if codeFlags[p] != 0 {
+                codeFlags[p] = 0
+                codeGen[p] &+= 1
+            }
+            p += 1
+        }
+    }
+
+    /// Forget all decoded-code bookkeeping (machine reset).
+    public func resetCodeTracking() {
+        if ramPages > 0 {
+            memset(UnsafeMutableRawPointer(codeFlags), 0, ramPages)
+            var i = 0
+            while i < ramPages { codeGen[i] &+= 1; i += 1 }
+        }
     }
 
     public func addRegion(_ region: MemoryRegion) {
@@ -162,6 +213,7 @@ public final class Bus {
     public func write(_ pa: UInt64, _ size: Int, _ value: UInt64) -> Bool {
         for r in regions where pa &- r.base < r.size {
             if r.readOnly { return false }
+            noteWrite(pa, size)
             let p = r.host + Int(truncatingIfNeeded: pa &- r.base)
             switch size {
             case 1: p.storeBytes(of: UInt8(truncatingIfNeeded: value), as: UInt8.self)
@@ -207,6 +259,7 @@ public final class Bus {
             }
             return true
         }
+        noteWrite(pa, count)
         memcpy(p, src, count)
         return true
     }
@@ -233,6 +286,7 @@ public final class Bus {
 
     public func fill(_ pa: UInt64, _ value: UInt8, _ count: Int) {
         if let p = hostPointer(pa, length: UInt64(count)) {
+            noteWrite(pa, count)
             memset(p, Int32(value), count)
         } else {
             for i in 0..<count { write8(pa &+ UInt64(i), value) }

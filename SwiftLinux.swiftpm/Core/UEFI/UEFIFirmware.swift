@@ -902,6 +902,7 @@ public final class UEFIFirmware: FirmwareHost {
         guard let len = size(h.x[12]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
             if let s = bus.hostPointer(phys(src), length: UInt64(len)), let d = bus.hostPointer(phys(dst), length: UInt64(len)) {
+                bus.noteWrite(phys(dst), len)
                 memmove(d, s, len)
             } else {
                 writeBytes(dst, readBytes(src, len))
@@ -914,7 +915,10 @@ public final class UEFIFirmware: FirmwareHost {
         let buf = h.x[10], v = UInt8(truncatingIfNeeded: h.x[12])
         guard let len = size(h.x[11]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
-            if let d = bus.hostPointer(phys(buf), length: UInt64(len)) { memset(d, Int32(v), len) }
+            if let d = bus.hostPointer(phys(buf), length: UInt64(len)) {
+                bus.noteWrite(phys(buf), len)
+                memset(d, Int32(v), len)
+            }
             else { writeBytes(buf, [UInt8](repeating: v, count: len)) }
         }
         h.s.pointee.pc = h.x[1]

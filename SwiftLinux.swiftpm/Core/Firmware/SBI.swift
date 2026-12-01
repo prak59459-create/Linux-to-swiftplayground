@@ -113,7 +113,7 @@ public final class SBI {
         // ---- Remote fences
         case SBI.extRFence:
             switch fid {
-            case 0: break
+            case 0: hart.flushDecodedCode()          // remote FENCE.I
             case 1, 2: hart.flushTLB()
             default: err = SBI.errNotSupported
             }

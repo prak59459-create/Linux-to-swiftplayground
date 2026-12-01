@@ -45,10 +45,11 @@ extension Hart {
         raiseException(Cause.illegalInstruction, UInt64(raw))
     }
 
-    /// Execute up to `count` instructions. Stops early when `breakBatch` is set
-    /// (interrupt state changed, MMIO access, WFI, ...). Returns the number of
-    /// instructions retired (approximately).
-    public func execute(_ count: Int) -> Int {
+    /// The original fetch-decode-execute interpreter. The main loop in
+    /// HartRun.swift uses it for instructions that are not pre-decoded
+    /// (system, CSR, atomics, floating-point arithmetic, ...).
+    /// Stops early when `breakBatch` is set. Returns the number of instructions run.
+    public func executeLegacy(_ count: Int) -> Int {
         let x = self.x
         let s = self.s
         let ctab = RVC.table
