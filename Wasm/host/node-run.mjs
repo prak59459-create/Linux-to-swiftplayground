@@ -13,19 +13,22 @@ const imports = {
   env: {
     host_console: (p, n) => { process.stdout.write(new Uint8Array(mem.buffer, p, n)); },
     host_log: (p, n) => { process.stderr.write('[engine] ' + dec.decode(new Uint8Array(mem.buffer, p, n)) + '\n'); },
-    jit_install: (p, n) => {
+    host_net_tx: () => {},
+    host_event: () => {},
+    jit_install: (p, n, count) => {
       try {
         const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
         const inst = new WebAssembly.Instance(m, { env: { memory: mem, table } });
-        const idx = table.grow(1);
-        table.set(idx, inst.exports.f);
-        jitCount++; jitBytes += n;
-        return idx;
+        const base = table.grow(count);
+        for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+        jitCount += count; jitBytes += n;
+        return base;
       } catch (e) {
         process.stderr.write('[jit] ' + e + '\n');
         return 0;
       }
     },
+
   },
 };
 const wasi = new WASI({ version: 'preview1', args: ['engine'], env: {}, preopens: { '/': '/' }, returnOnExit: true });

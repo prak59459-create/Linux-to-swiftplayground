@@ -61,6 +61,8 @@ public struct MachineConfig {
     public var extraCmdline: String = ""
     /// Number of virtual CPUs (harts). Each runs on its own host thread.
     public var cpus: Int = 1
+    /// Network card backend to use instead of the built-in NAT (WebAssembly build).
+    public var networkBackend: NetworkBackend? = nil
     public init() {}
 }
 
@@ -90,10 +92,14 @@ public final class Machine {
 
     // Optional devices (set up by extensions)
     public var net: VirtioNet?
+    #if !os(WASI)
     public var nat: NATStack?
+    #endif
     public var keyboard: VirtioInput?
     public var tablet: VirtioInput?
+    #if !os(WASI)
     public var p9: Virtio9P?
+    #endif
 
     /// Console output callback (called on the emulator thread with buffered bytes).
     public var onConsoleOutput: (([UInt8]) -> Void)?
@@ -133,7 +139,11 @@ public final class Machine {
     private var mipsWindowCount: UInt64 = 0
 
     public static func monotonicNs() -> UInt64 {
+        #if os(WASI)
+        return UInt64(Date().timeIntervalSinceReferenceDate * 1e9)
+        #else
         return DispatchTime.now().uptimeNanoseconds
+        #endif
     }
 
     public init(config: MachineConfig) throws {
@@ -229,7 +239,12 @@ public final class Machine {
             slot += 1
         }
         attachVirtio(VirtioRNG(), slot: 8)
-        if config.network {
+        if let backend = config.networkBackend {
+            let v = VirtioNet(nat: backend)
+            net = v
+            attachVirtio(v, slot: 9)
+        } else if config.network {
+            #if !os(WASI)
             let n = NATStack()
             n.post = { [unowned self] block in self.post(block) }
             n.onLog = { [unowned self] s in self.log("net: " + s) }
@@ -238,12 +253,15 @@ public final class Machine {
             nat = n
             net = v
             attachVirtio(v, slot: 9)
+            #endif
         }
+        #if !os(WASI)
         if let share = config.sharedFolder {
             let p = Virtio9P(rootPath: share, tag: "hostshare")
             p9 = p
             attachVirtio(p, slot: 10)
         }
+        #endif
         if config.display != nil {
             let k = VirtioInput(kind: .keyboard)
             let t = VirtioInput(kind: .tablet)
@@ -490,6 +508,7 @@ public final class Machine {
                 } else {
                     flushConsole()
                     let timeout = stopped ? 50 : msUntilNextTimer(h)
+                    #if !os(WASI)
                     if let n = nat {
                         if smp {
                             let fds = withDevices { n.waitDescriptors() }
@@ -501,6 +520,9 @@ public final class Machine {
                     } else if !h.hasRemoteWork {
                         waiter.wait(timeoutMs: timeout, extra: nil)
                     }
+                    #else
+                    if !h.hasRemoteWork { waiter.wait(timeoutMs: timeout, extra: nil) }
+                    #endif
                     updateTimers(h)
                     continue
                 }
@@ -521,7 +543,9 @@ public final class Machine {
             let now = Machine.monotonicNs()
             if now &- lastPoll > 2_000_000 {
                 lastPoll = now
+                #if !os(WASI)
                 if let n = nat { withDevices { n.poll(timeoutMs: 0, waiter: nil) } }
+                #endif
                 if now &- lastConsoleFlush > 15_000_000 { flushConsole() }
                 if now &- mipsWindowStart > 1_000_000_000 {
                     let total = instructionsExecuted
@@ -536,6 +560,106 @@ public final class Machine {
         thread = nil
         // Must be the last thing the thread does: observers may release the machine.
         setPower(.poweredOff)
+    }
+
+    // MARK: - Running without threads (WebAssembly host)
+
+    /// Result of `runSlice`.
+    public enum SliceResult {
+        /// Instructions ran; call again soon.
+        case ran
+        /// Nothing to do for up to this many milliseconds (or until input).
+        case idle(Int32)
+        case poweredOff
+    }
+
+    private var sliceStarted = false
+    private var sliceMipsBase: UInt64 = 0
+
+    /// One step of a single-threaded run loop (boot hart only), for hosts
+    /// that drive the machine themselves instead of using `start()`.
+    public func runSlice(maxInstructions: Int) -> SliceResult {
+        if !sliceStarted {
+            sliceStarted = true
+            do {
+                try reset()
+            } catch {
+                log("boot failed: \(error)")
+                consoleWrite(Array("\r\n[SwiftVM] boot failed: \(error)\r\n".utf8))
+                flushConsole()
+                stopRequested = true
+                setPower(.poweredOff)
+                return .poweredOff
+            }
+            setPower(.running)
+            mipsWindowStart = Machine.monotonicNs()
+            sliceMipsBase = instructionsExecuted
+        }
+        if stopRequested { return .poweredOff }
+        drainPosted()
+        if powerOffRequested {
+            powerOffRequested = false
+            flushConsole()
+            stopRequested = true
+            setPower(.poweredOff)
+            return .poweredOff
+        }
+        if rebootRequested {
+            rebootRequested = false
+            flushConsole()
+            do { try reset() } catch {
+                log("reboot failed: \(error)")
+                stopRequested = true
+                setPower(.poweredOff)
+                return .poweredOff
+            }
+            return .ran
+        }
+        feedUART()
+        let h = hart
+        let hs = h.s
+        h.serviceRemote()
+        if hs.pointee.wfi {
+            updateTimers(h)
+            if h.pendingBits != 0 {
+                hs.pointee.wfi = false
+            } else {
+                flushConsole()
+                return .idle(msUntilNextTimer(h))
+            }
+        }
+        var executed = 0
+        while executed < maxInstructions {
+            let n = h.execute(min(16384, maxInstructions - executed))
+            executed += n
+            h.executed &+= UInt64(n)
+            if idleRequestMs >= 0 {
+                let ms = idleRequestMs
+                idleRequestMs = -1
+                flushConsole()
+                updateTimers(h)
+                h.checkInterrupts()
+                return .idle(ms)
+            }
+            updateTimers(h)
+            h.serviceRemote()
+            h.checkInterrupts()
+            if hs.pointee.wfi || powerOffRequested || rebootRequested || n == 0 { break }
+            lock.lock()
+            let more = !posted.isEmpty
+            lock.unlock()
+            if more { break }
+        }
+        h.jitTick()
+        let now = Machine.monotonicNs()
+        if now &- lastConsoleFlush > 15_000_000 { flushConsole() }
+        if now &- mipsWindowStart > 1_000_000_000 {
+            let total = instructionsExecuted
+            mips = Double(total &- sliceMipsBase) / (Double(now &- mipsWindowStart) / 1e9) / 1e6
+            mipsWindowStart = now
+            sliceMipsBase = total
+        }
+        return .ran
     }
 
     // MARK: - Secondary harts
@@ -871,11 +995,13 @@ public final class EventWaiter {
     private var fds: [Int32] = [-1, -1]
 
     public init() {
+        #if !os(WASI)
         _ = fds.withUnsafeMutableBufferPointer { pipe($0.baseAddress!) }
         for fd in fds where fd >= 0 {
             let flags = fcntl(fd, F_GETFL)
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         }
+        #endif
     }
 
     deinit {

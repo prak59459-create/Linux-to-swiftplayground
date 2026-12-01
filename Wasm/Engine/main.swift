@@ -18,10 +18,41 @@ func hostConsole(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 @_extern(wasm, module: "env", name: "host_log")
 func hostLog(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 
-/// Compiles a WebAssembly module, adds its function "f" to the function table
-/// and returns the table index (0 on failure).
+/// Compiles a WebAssembly module, adds its functions "f0"..."f<count-1>" to the
+/// function table and returns the table index of the first (0 on failure).
 @_extern(wasm, module: "env", name: "jit_install")
-func jitInstallImport(_ bytes: UnsafeRawPointer, _ count: Int32) -> UInt32
+func jitInstallImport(_ bytes: UnsafeRawPointer, _ length: Int32, _ count: Int32) -> UInt32
+
+/// An Ethernet frame sent by the guest (to the app's NAT).
+@_extern(wasm, module: "env", name: "host_net_tx")
+func hostNetTx(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
+
+/// Events for the app as JSON (UEFI boot menu state).
+@_extern(wasm, module: "env", name: "host_event")
+func hostEvent(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
+
+struct BootEvent: Encodable {
+    var t = "boot"
+    var titles: [String]
+    var selection: Int
+    var active: Bool
+}
+
+func sendEvent<T: Encodable>(_ event: T) {
+    guard let data = try? JSONEncoder().encode(event) else { return }
+    let b = [UInt8](data)
+    b.withUnsafeBufferPointer { hostEvent($0.baseAddress!, Int32($0.count)) }
+}
+
+/// Network card backend that hands frames to the host page.
+final class FrameBridge: NetworkBackend {
+    var deliver: (([UInt8]) -> Void)?
+    func receiveFromGuest(_ frame: [UInt8]) {
+        frame.withUnsafeBufferPointer { hostNetTx($0.baseAddress!, Int32($0.count)) }
+    }
+}
+
+nonisolated(unsafe) var bridge: FrameBridge?
 
 func log(_ s: String) {
     var b = Array(s.utf8)
@@ -32,16 +63,27 @@ func log(_ s: String) {
 
 nonisolated(unsafe) var machine: Machine?
 
+struct Drive: Decodable {
+    var path: String
+    var readOnly: Bool?
+    var cdrom: Bool?
+}
+
 struct EngineConfig: Decodable {
     var memoryMB: Int?
     var boot: String?                  // "uefi" (default) or "linux"
     var kernel: String?
+    var firmware: String?
     var initrd: String?
     var cmdline: String?
     var disks: [String]?
     var cdroms: [String]?
+    var drives: [Drive]?               // in order (used instead of disks/cdroms)
     var nvram: String?
     var jit: Bool?
+    var net: Bool?
+    var display: [Int]?                // [width, height]
+    var jitThreshold: Int?
 }
 
 // MARK: - Exports
@@ -68,25 +110,44 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
     mc.memoryMB = cfg.memoryMB ?? 512
     mc.cpus = 1
     mc.network = false
+    if cfg.net ?? false {
+        let b = FrameBridge()
+        bridge = b
+        mc.networkBackend = b
+    }
     mc.nvramPath = cfg.nvram
-    mc.disks = (cfg.disks ?? []).map { DiskConfig(path: $0) }
-        + (cfg.cdroms ?? []).map { DiskConfig(path: $0, readOnly: true, isCDROM: true) }
+    if let d = cfg.display, d.count == 2, d[0] > 0, d[1] > 0 {
+        mc.display = (d[0], d[1])
+    }
+    if let drives = cfg.drives {
+        mc.disks = drives.map { DiskConfig(path: $0.path, readOnly: ($0.readOnly ?? false) || ($0.cdrom ?? false), isCDROM: $0.cdrom ?? false) }
+    } else {
+        mc.disks = (cfg.disks ?? []).map { DiskConfig(path: $0) }
+            + (cfg.cdroms ?? []).map { DiskConfig(path: $0, readOnly: true, isCDROM: true) }
+    }
     if cfg.boot == "linux", let k = cfg.kernel {
         mc.boot = .linux(kernel: k, initrd: cfg.initrd, cmdline: cfg.cmdline ?? "console=ttyS0")
+    } else if cfg.boot == "firmware", let f = cfg.firmware {
+        mc.boot = .firmware(path: f, payload: cfg.kernel, initrd: cfg.initrd, cmdline: cfg.cmdline ?? "console=ttyS0")
     } else {
         mc.boot = .uefi
     }
     do {
         let m = try Machine(config: mc)
         if case .uefi = mc.boot {
-            m.firmware = UEFIFirmware(nvramPath: cfg.nvram)
+            let fw = UEFIFirmware(nvramPath: cfg.nvram)
+            fw.onBootStatus = { titles, selection, active in
+                sendEvent(BootEvent(titles: titles, selection: selection, active: active))
+            }
+            m.firmware = fw
         }
         m.onConsoleOutput = { bytes in
             bytes.withUnsafeBufferPointer { hostConsole($0.baseAddress!, Int32($0.count)) }
         }
         m.onLog = { s in log(s) }
+        if let t = cfg.jitThreshold, t > 0 { Hart.jitThreshold = UInt32(min(t, 1 << 20)) }
         if cfg.jit ?? true {
-            m.hart.jitInstall = { p, n in jitInstallImport(p, Int32(n)) }
+            m.hart.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
         }
         machine = m
         return 0
@@ -108,6 +169,53 @@ public func engineRun(_ budget: Int32) -> Int32 {
     }
 }
 
+/// An Ethernet frame for the guest.
+@_expose(wasm, "engine_net_rx")
+public func engineNetRx(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
+    let frame = Array(UnsafeBufferPointer(start: bytes, count: Int(count)))
+    bridge?.deliver?(frame)
+}
+
+/// Machine control: 1 reboot, 2 power off (hard), 3 boot the n-th UEFI boot
+/// option, 4 open the firmware menu, 5/6 key down/up (Linux key code),
+/// 7/8 pointer button down/up, 9 wheel.
+@_expose(wasm, "engine_control")
+public func engineControl(_ cmd: Int32, _ arg: Int32) {
+    guard let m = machine else { return }
+    switch cmd {
+    case 1: m.reboot()
+    case 2: m.stop()
+    case 3: (m.firmware as? UEFIFirmware)?.bootManager?.hostChoice = Int(arg)
+    case 4: (m.firmware as? UEFIFirmware)?.bootManager?.hostOpenMenu = true
+    case 5, 6:
+        if let kb = m.keyboard, kb.isReady { kb.key(UInt16(truncatingIfNeeded: arg), down: cmd == 5) }
+    case 7, 8:
+        if let t = m.tablet, t.isReady { t.button(UInt16(truncatingIfNeeded: arg), down: cmd == 7) }
+    case 9:
+        if let t = m.tablet, t.isReady { t.wheel(arg) }
+    default: break
+    }
+}
+
+/// Absolute pointer position (0...1).
+@_expose(wasm, "engine_pointer")
+public func enginePointer(_ x: Double, _ y: Double) {
+    if let t = machine?.tablet, t.isReady { t.pointer(x: x, y: y) }
+}
+
+/// Bit 0: the guest's keyboard driver is ready; bit 1: the tablet's.
+@_expose(wasm, "engine_status")
+public func engineStatus() -> Int32 {
+    guard let m = machine else { return 0 }
+    return ((m.keyboard?.isReady ?? false) ? 1 : 0) | ((m.tablet?.isReady ?? false) ? 2 : 0)
+}
+
+/// Address of the framebuffer (BGRX, width * height * 4 bytes), or 0.
+@_expose(wasm, "engine_fb")
+public func engineFB() -> UnsafeMutableRawPointer? {
+    return machine?.vram?.host
+}
+
 /// Bytes typed on the console.
 @_expose(wasm, "engine_input")
 public func engineInput(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
@@ -118,6 +226,13 @@ public func engineInput(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
 @_expose(wasm, "engine_mips")
 public func engineMips() -> Double {
     return machine?.mips ?? 0
+}
+
+/// JIT statistics: 0 entries into translated code, 1 instructions run there.
+@_expose(wasm, "engine_jit_stat")
+public func engineJitStat(_ i: Int32) -> Double {
+    guard let h = machine?.hart else { return 0 }
+    return Double(i == 0 ? h.jitEntries : h.jitInstructions)
 }
 
 /// Total instructions executed.
@@ -137,11 +252,12 @@ public func engineLoopbench(_ path: UnsafePointer<UInt8>, _ pathLen: Int32, _ do
     bus.addRAM(ram)
     bus.writeData(0x8000_0000, [UInt8](data))
     let h = Hart(bus: bus)
-    if jit != 0 { h.jitInstall = { p, n in jitInstallImport(p, Int32(n)) } }
+    if jit != 0 { h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) } }
     h.reset(pc: 0x8000_0000)
     var n: UInt64 = 0
     while h.s.pointee.pc != done && n < 4_000_000_000 {
         n &+= UInt64(h.execute(1 << 16))
+        h.jitTick()
     }
     return Double(n)
 }

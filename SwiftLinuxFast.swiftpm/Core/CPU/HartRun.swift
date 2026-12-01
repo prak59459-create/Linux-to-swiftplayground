@@ -6,6 +6,9 @@
 
 import Foundation
 
+/// Signature of a translated block: JITContext* -> instructions executed.
+public typealias JITBlockFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
+
 /// Operand accessors for the slot being executed.
 extension UnsafeMutablePointer where Pointee == DInst {
     @inline(__always) var rd: Int { return Int(truncatingIfNeeded: pointee.rd) }
@@ -68,6 +71,43 @@ extension Hart {
                 continue
             }
             var slot = page + Int(truncatingIfNeeded: off0 &>> 1)
+            #if arch(wasm32)
+            if let jt = s.pointee.decJit {
+                let ji = Int(truncatingIfNeeded: off0 &>> 1)
+                let v = jt[ji]
+                if v >= 0x8000_0000, jitDispatcher != 0, let cache = jitCache {
+                    // Translated code for this entry point: remember it in the
+                    // jump cache and let the dispatcher chain blocks from here.
+                    let ctx = jitCtx
+                    let priv = UInt32(truncatingIfNeeded: s.pointee.priv)
+                    let ce = cache + Int(truncatingIfNeeded: (pc &>> 1) & UInt64(JITCache.count - 1))
+                    ce.pointee.pc = pc
+                    ce.pointee.fn = v & 0x7FFF_FFFF
+                    ce.pointee.priv = priv
+                    ctx.pointee.rTLB = rTLB
+                    ctx.pointee.wTLB = wTLB
+                    ctx.pointee.budget = Int32(truncatingIfNeeded: min(count &- n, 1 << 30))
+                    ctx.pointee.pc = pc
+                    ctx.pointee.priv = priv
+                    ctx.pointee.cache = cache
+                    let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
+                    let done = Int(fn(UnsafeMutableRawPointer(ctx)))
+                    jitEntries &+= 1
+                    jitInstructions &+= UInt64(done)
+                    if done > 0 {
+                        n &+= done
+                        pc = ctx.pointee.pc
+                        continue run
+                    }
+                    // Left before its first instruction (TLB miss): interpret it.
+                } else if v < Hart.jitThreshold {
+                    jt[ji] = v &+ 1
+                } else if v == Hart.jitThreshold {
+                    queueBlock(page, ji)
+                    continue run
+                }
+            }
+            #endif
             // Straight-line code: walk the slots without recomputing them from
             // pc. Control transfers, page ends and slow paths restart `run`.
             step: while true {
@@ -949,6 +989,76 @@ extension Hart {
             writeS(rd, r); raiseFlags(fl)
         }
         setFSDirty()
+    }
+
+    /// Entry points run this many times before they are translated. Compiling
+    /// costs the host far more than running a block a few hundred times in
+    /// the interpreter, so only really hot code is translated.
+    nonisolated(unsafe) public static var jitThreshold: UInt32 = 1000
+    /// Marker for entry points that cannot be translated.
+    static let jitNever: UInt32 = 0x7FFF_FFFF
+    /// Marker for entry points whose translation waits in `jitPending`.
+    static let jitQueued: UInt32 = 0x7FFF_FFFE
+    /// Translations compiled together: fewer, larger modules cost the host's
+    /// compiler much less than one module per block.
+    static let jitBatch = 32
+    static let jitBatchBytes = 96 << 10
+
+    /// Translate the code starting at `index` of the current decoded page and
+    /// queue it for compilation.
+    func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int) {
+        guard jitInstall != nil, let jt = s.pointee.decJit else { return }
+        guard let body = BlockTranslator.translateBody(slots: page, start: index, decode: { i in
+            self.decodeSlot(page + i, page)
+        }) else {
+            jt[index] = Hart.jitNever
+            return
+        }
+        let key = UInt(bitPattern: s.pointee.decHost!) &>> 12
+        let entry = decoded + Int(truncatingIfNeeded: key & UInt(Hart.decodedPageCount - 1))
+        jt[index] = Hart.jitQueued
+        jitPending.append(PendingBlock(entry: entry, key: key, epoch: entry.pointee.epoch, index: index, body: body))
+        jitPendingBytes += body.count
+        if jitPending.count >= Hart.jitBatch || jitPendingBytes >= Hart.jitBatchBytes { flushJIT() }
+    }
+
+    /// Called between slices of execution: compile what has waited a while.
+    public func jitTick() {
+        if jitPending.isEmpty { return }
+        jitPendingAge += 1
+        if jitPendingAge >= 3 { flushJIT() }
+    }
+
+    /// Compile all queued translations in one module and enable them.
+    func flushJIT() {
+        let pending = jitPending
+        jitPending.removeAll(keepingCapacity: true)
+        jitPendingBytes = 0
+        jitPendingAge = 0
+        guard !pending.isEmpty, let install = jitInstall else { return }
+        func give_up() {
+            for p in pending where p.entry.pointee.key == p.key && p.entry.pointee.epoch == p.epoch {
+                if let jt = p.entry.pointee.jit, jt[p.index] == Hart.jitQueued { jt[p.index] = Hart.jitNever }
+            }
+        }
+        if jitDispatcher == 0 {
+            let d = BlockTranslator.dispatcherModule()
+            let fn = d.withUnsafeBytes { install($0.baseAddress!, $0.count, 1) }
+            if fn == 0 || fn >= 0x8000_0000 { jitInstall = nil; give_up(); return }
+            jitDispatcher = fn
+            let c = UnsafeMutablePointer<JITCacheEntry>.allocate(capacity: JITCache.count)
+            c.initialize(repeating: JITCacheEntry(), count: JITCache.count)
+            jitCache = c
+        }
+        let module = BlockTranslator.batchModule(pending.map { $0.body })
+        let base = module.withUnsafeBytes { install($0.baseAddress!, $0.count, pending.count) }
+        if base == 0 || base >= 0x8000_0000 - UInt32(pending.count) { give_up(); return }
+        for (i, p) in pending.enumerated() {
+            // The page may have been dropped or re-decoded meanwhile.
+            guard p.entry.pointee.key == p.key, p.entry.pointee.epoch == p.epoch,
+                  let jt = p.entry.pointee.jit, jt[p.index] == Hart.jitQueued else { continue }
+            jt[p.index] = (base + UInt32(i)) | 0x8000_0000
+        }
     }
 
     /// AMO on a host pointer. Returns false for an unknown operation.

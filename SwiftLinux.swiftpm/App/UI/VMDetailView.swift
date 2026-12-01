@@ -111,7 +111,7 @@ struct VMDetailView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if session.isRunning {
-                        Text(String(format: "%.0f MIPS", session.mips))
+                        Text(String(format: session.usingJIT ? "JIT %.0f MIPS" : "%.0f MIPS", session.mips))
                             .font(.caption.monospacedDigit())
                             .foregroundColor(.secondary)
                     }

@@ -46,7 +46,10 @@ public final class MemoryRegion {
 
     deinit {
         if ownsMemory {
-            if mapped { munmap(host, Int(size)) } else { host.deallocate() }
+            #if os(Linux) || canImport(Darwin)
+            if mapped { munmap(host, Int(size)); return }
+            #endif
+            host.deallocate()
         }
     }
 
@@ -56,6 +59,7 @@ public final class MemoryRegion {
 
     /// Zero the whole region (used on reset) and give the pages back to the OS.
     public func clear() {
+        #if os(Linux) || canImport(Darwin)
         if mapped {
             // Replace the mapping with fresh zero pages at the same address. This
             // avoids touching (and therefore committing) every page of guest RAM.
@@ -63,9 +67,10 @@ public final class MemoryRegion {
             if p == nil || p == MAP_FAILED || p != host {
                 memset(host, 0, Int(size))
             }
-        } else {
-            memset(host, 0, Int(size))
+            return
         }
+        #endif
+        memset(host, 0, Int(size))
     }
 }
 

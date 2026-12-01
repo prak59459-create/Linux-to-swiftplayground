@@ -14,6 +14,15 @@
 
 import Foundation
 
+/// A translation waiting to be compiled (see `Hart.queueBlock`).
+struct PendingBlock {
+    var entry: UnsafeMutablePointer<DecodedPage>
+    var key: UInt
+    var epoch: UInt32
+    var index: Int
+    var body: [UInt8]
+}
+
 /// State shared between the interpreter and translated blocks.
 public struct JITContext {
     public var x: UnsafeMutablePointer<UInt64>
@@ -255,8 +264,9 @@ struct BlockTranslator {
 
     // MARK: Translation
 
-    /// Build the module. Returns nil when the first instruction is not supported.
-    static func translate(slots: UnsafeMutablePointer<DInst>, start: Int, decode: (Int) -> Void) -> [UInt8]? {
+    /// Translate a block into a function body (locals and code) for
+    /// `batchModule`. Returns nil when the first instruction is not supported.
+    static func translateBody(slots: UnsafeMutablePointer<DInst>, start: Int, decode: (Int) -> Void) -> [UInt8]? {
         var t = BlockTranslator()
         var i = start
         var off: Int32 = 0
@@ -282,7 +292,46 @@ struct BlockTranslator {
             t.hasLoop = true
         }
         t.emitBody()
-        return t.module()
+        var body = WasmWriter()
+        body.u32(2)
+        body.u32(BlockTranslator.numI32Locals); body.byte(W.i32)
+        body.u32(BlockTranslator.numI64Locals); body.byte(W.i64)
+        body.bytes += t.w.bytes
+        return body.bytes
+    }
+
+    /// A module with translated blocks as functions "f0", "f1"... of type
+    /// (JITContext*) -> instructions executed, importing env.memory.
+    static func batchModule(_ bodies: [[UInt8]]) -> [UInt8] {
+        var m = WasmWriter()
+        m.bytes = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+        m.section(1, [0x01, 0x60, 0x01, W.i32, 0x01, W.i32])
+        var imp = WasmWriter()
+        imp.u32(1)
+        imp.u32(3); imp.bytes += Array("env".utf8)
+        imp.u32(6); imp.bytes += Array("memory".utf8)
+        imp.byte(0x02); imp.byte(0x00); imp.u32(0)
+        m.section(2, imp.bytes)
+        var fns = WasmWriter()
+        fns.u32(UInt32(bodies.count))
+        for _ in bodies { fns.u32(0) }
+        m.section(3, fns.bytes)
+        var exp = WasmWriter()
+        exp.u32(UInt32(bodies.count))
+        for i in 0..<bodies.count {
+            let name = Array("f\(i)".utf8)
+            exp.u32(UInt32(name.count)); exp.bytes += name
+            exp.byte(0x00); exp.u32(UInt32(i))
+        }
+        m.section(7, exp.bytes)
+        var code = WasmWriter()
+        code.u32(UInt32(bodies.count))
+        for b in bodies {
+            code.u32(UInt32(b.count))
+            code.bytes += b
+        }
+        m.section(10, code.bytes)
+        return m.bytes
     }
 
     mutating func emitBody() {
@@ -384,41 +433,11 @@ struct BlockTranslator {
         imp.byte(0x01); imp.byte(0x70); imp.byte(0x00); imp.u32(0)   // funcref table, min 0
         m.section(2, imp.bytes)
         m.section(3, [0x01, 0x00])
-        m.section(7, [0x01, 0x01, 0x66, 0x00, 0x00])
+        m.section(7, [0x01, 0x02, 0x66, 0x30, 0x00, 0x00])    // export "f0"
         var body = WasmWriter()
         body.u32(2)
         body.u32(4); body.byte(W.i32)
         body.u32(1); body.byte(W.i64)
-        body.bytes += w.bytes
-        var code = WasmWriter()
-        code.u32(1)
-        code.u32(UInt32(body.bytes.count))
-        code.bytes += body.bytes
-        m.section(10, code.bytes)
-        return m.bytes
-    }
-
-    mutating func module() -> [UInt8] {
-        var m = WasmWriter()
-        m.bytes = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
-        // type section: (i32) -> i32
-        m.section(1, [0x01, 0x60, 0x01, W.i32, 0x01, W.i32])
-        // import section: env.memory
-        var imp = WasmWriter()
-        imp.u32(1)
-        imp.u32(3); imp.bytes += Array("env".utf8)
-        imp.u32(6); imp.bytes += Array("memory".utf8)
-        imp.byte(0x02); imp.byte(0x00); imp.u32(0)
-        m.section(2, imp.bytes)
-        // function section
-        m.section(3, [0x01, 0x00])
-        // export section: "f"
-        m.section(7, [0x01, 0x01, 0x66, 0x00, 0x00])
-        // code section
-        var body = WasmWriter()
-        body.u32(2)
-        body.u32(BlockTranslator.numI32Locals); body.byte(W.i32)
-        body.u32(BlockTranslator.numI64Locals); body.byte(W.i64)
         body.bytes += w.bytes
         var code = WasmWriter()
         code.u32(1)

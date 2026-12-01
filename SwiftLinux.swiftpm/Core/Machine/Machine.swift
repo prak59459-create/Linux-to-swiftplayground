@@ -650,6 +650,7 @@ public final class Machine {
             lock.unlock()
             if more { break }
         }
+        h.jitTick()
         let now = Machine.monotonicNs()
         if now &- lastConsoleFlush > 15_000_000 { flushConsole() }
         if now &- mipsWindowStart > 1_000_000_000 {

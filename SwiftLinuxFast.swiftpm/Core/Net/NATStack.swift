@@ -5,8 +5,9 @@
 // special privileges are required (works inside an iOS app sandbox).
 
 import Foundation
+#if !os(WASI)
 
-public final class NATStack {
+public final class NATStack: NetworkBackend {
     public static let guestIP: UInt32 = 0x0A00_020F      // 10.0.2.15
     public static let gatewayIP: UInt32 = 0x0A00_0202    // 10.0.2.2
     public static let dnsIP: UInt32 = 0x0A00_0203        // 10.0.2.3
@@ -737,3 +738,5 @@ public final class NATStack {
         }
     }
 }
+
+#endif // !os(WASI)

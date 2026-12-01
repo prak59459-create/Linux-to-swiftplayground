@@ -2,6 +2,7 @@
 // Small portability layer over BSD sockets (Linux Glibc and Darwin).
 
 import Foundation
+#if !os(WASI)
 #if canImport(Glibc)
 import Glibc
 #elseif canImport(Darwin)
@@ -122,3 +123,5 @@ enum Sock {
         return err
     }
 }
+
+#endif // !os(WASI)

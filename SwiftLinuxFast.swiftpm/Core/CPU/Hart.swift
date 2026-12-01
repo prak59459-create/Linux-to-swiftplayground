@@ -39,6 +39,26 @@ public final class Hart {
     public let waiter = EventWaiter()
     /// Instructions run by this hart (updated by its own thread).
     public var executed: UInt64 = 0
+    /// Installs a WebAssembly module with translated blocks (bytes, length,
+    /// number of functions "f0"...) and returns the function table index of
+    /// the first, or 0 on failure. Set by the WebAssembly host to enable the JIT.
+    public var jitInstall: ((UnsafeRawPointer, Int, Int) -> UInt32)?
+    /// Translations waiting to be compiled together (see `queueBlock`).
+    var jitPending: [PendingBlock] = []
+    var jitPendingBytes = 0
+    var jitPendingAge = 0
+    /// Per RAM page: nonzero when this hart may have a write-TLB entry for it
+    /// (lets `purgeWriteTLB` skip the scan for pages never written through it).
+    var writeMapped: UnsafeMutablePointer<UInt8>?
+    /// JIT statistics: entries into translated code and instructions run there.
+    public var jitEntries: UInt64 = 0
+    public var jitInstructions: UInt64 = 0
+    /// Context passed to translated blocks.
+    public let jitCtx: UnsafeMutablePointer<JITContext>
+    /// Jump cache for translated blocks (allocated with the first translation).
+    var jitCache: UnsafeMutablePointer<JITCacheEntry>?
+    /// Function index of the dispatcher (0 = not created yet).
+    var jitDispatcher: UInt32 = 0
     // Raw pointers to fields of `s` that other threads access atomically.
     let ipiPtr: UnsafeMutableRawPointer
     let asyncPtr: UnsafeMutableRawPointer
@@ -66,6 +86,8 @@ public final class Hart {
         s = .allocate(capacity: 1)
         s.initialize(to: HartState())
         index = Int(hartID)
+        jitCtx = .allocate(capacity: 1)
+        jitCtx.initialize(to: JITContext(x: x))
         let base = UnsafeMutableRawPointer(s)
         ipiPtr = base + MemoryLayout<HartState>.offset(of: \HartState.ipiPending)!
         asyncPtr = base + MemoryLayout<HartState>.offset(of: \HartState.asyncReq)!
@@ -146,6 +168,7 @@ public final class Hart {
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         s.pointee.decBase = UInt64.max
+        clearJITCache()
         updateContext()
     }
 
@@ -161,6 +184,14 @@ public final class Hart {
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         s.pointee.decBase = UInt64.max
+        clearJITCache()
+    }
+
+    /// Forget all jump cache entries (translations or mappings changed).
+    @inline(__always) func clearJITCache() {
+        if let c = jitCache {
+            memset(UnsafeMutableRawPointer(c), 0xFF, JITCache.count * MemoryLayout<JITCacheEntry>.stride)
+        }
     }
 
     /// Recompute which TLB sets are active (after priv/satp/mstatus changes).
@@ -432,6 +463,7 @@ public final class Hart {
                 let e = wEntry(va)
                 e.pointee.tag = va &>> 12
                 e.pointee.host = page
+                if ppn >= 0 { noteWriteMapped(ppn) }
             }
             switch size {
             case 1: hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self)

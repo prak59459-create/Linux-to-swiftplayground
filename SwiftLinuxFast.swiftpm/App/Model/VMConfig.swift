@@ -31,6 +31,24 @@ enum VMBootKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Which emulator runs the machine.
+enum VMEngineKind: String, Codable, CaseIterable, Identifiable {
+    /// The JIT engine when the app has it, otherwise native.
+    case auto
+    /// WebAssembly engine with a RISC-V -> WebAssembly JIT, run by WebKit.
+    case jit
+    /// The emulator compiled into the app (multi-core, shared folder).
+    case native
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自動（JIT優先）"
+        case .jit: return "JIT（高速・1コア）"
+        case .native: return "ネイティブ（マルチコア・共有フォルダ）"
+        }
+    }
+}
+
 struct VMConfig: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
@@ -53,6 +71,8 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var shareBookmark: Data? = nil
     var shareName: String? = nil
     var icon: String = "server.rack"
+    /// Emulator choice (nil in configurations saved before this setting existed: auto).
+    var engine: VMEngineKind? = nil
     var created: Date = Date()
 
     init(name: String) {
@@ -63,6 +83,16 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var cpuCount: Int { return max(1, min(VMConfig.maxCPUs, cpus ?? 1)) }
 
     static let maxCPUs = 8
+
+    var engineKind: VMEngineKind { return engine ?? .auto }
+
+    /// Whether to run with the JIT engine when it is `available`.
+    func usesJIT(available: Bool) -> Bool {
+        switch engineKind {
+        case .auto, .jit: return available
+        case .native: return false
+        }
+    }
 
     /// Suggested CPU count for new machines: half of the host cores, at most 4.
     static var defaultCPUs: Int {

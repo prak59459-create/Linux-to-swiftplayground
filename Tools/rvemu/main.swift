@@ -18,6 +18,12 @@ if args.first == "apptest" {
     let store = VMStore(documents: docs)
     var created: UUID? = nil
     VMStore.resourceOverride = args[2]
+    if ProcessInfo.processInfo.environment["RVJIT"] == "1" {
+        // Run the machine on the WebAssembly engine in Chromium (as the app
+        // does in a WKWebView). Needs Resources/engine.svmz and Playwright.
+        VMStore.resourceDirectory = "SwiftLinux.swiftpm/Resources"
+        VMSession.remoteEngineFactory = { BrowserEngine() }
+    }
     store.createBundledAlpine(name: "Test Alpine") { id in created = id }
     let t0 = Date()
     while created == nil && Date().timeIntervalSince(t0) < 120 {
@@ -120,6 +126,81 @@ if args.first == "loopbench" {
         count = n
     }
     print(String(format: "loopbench: %.1f M instructions, best %.3f s, %.1f MIPS, %.2f ns/inst", Double(count) / 1e6, best, Double(count) / best / 1e6, best * 1e9 / Double(count)))
+    exit(0)
+}
+if args.first == "engineserver" {
+    // Test stand-in for the app's side of the WebAssembly engine: serves the
+    // engine page, engine.wasm and the fs/ requests (EngineFileServer) over HTTP.
+    //   rvemu engineserver <port> <resources dir> <engine.wasm> <allowed folder>...
+    let resources = URL(fileURLWithPath: args[2])
+    let wasmPath = args[3]
+    let files = EngineFileServer(roots: Array(args.dropFirst(4)))
+    let filesLock = NSLock()
+    guard let server = HTTPServer(port: UInt16(args[1])!, handler: { path, query, body in
+        if path.hasPrefix("/fs/") {
+            filesLock.lock()
+            defer { filesLock.unlock() }
+            let r = files.handle(op: String(path.dropFirst(4)), query: EngineFileServer.parseQuery(query), body: body)
+            return (r.status, r.contentType, r.data)
+        }
+        if path == "/engine.wasm" {
+            return (200, "application/wasm", (try? Data(contentsOf: URL(fileURLWithPath: wasmPath))) ?? Data())
+        }
+        let name = String(path.dropFirst())
+        if !name.contains("/"), let d = try? Data(contentsOf: resources.appendingPathComponent(name)) {
+            return (200, name.hasSuffix(".html") ? "text/html; charset=utf-8" : "application/javascript", d)
+        }
+        return (404, "text/plain", Data())
+    }) else { print("cannot listen"); exit(1) }
+    server.start()
+    print("engineserver listening on \(server.port)")
+    while true { sleep(1000) }
+}
+if args.first == "natbridge" {
+    // The app's network for an emulator in another process (tests of the
+    // WebAssembly engine): Ethernet frames on stdin/stdout, each prefixed with
+    // its length (u32 little endian). Arguments: host:guest port forwards.
+    let forwards: [(host: UInt16, guest: UInt16)] = args.dropFirst().compactMap { a in
+        let p = a.split(separator: ":")
+        guard p.count == 2, let h = UInt16(p[0]), let g = UInt16(p[1]) else { return nil }
+        return (h, g)
+    }
+    let host = NATHost(portForwards: forwards)
+    let outLock = NSLock()
+    host.onFrames = { frames in
+        outLock.lock()
+        var buf = [UInt8]()
+        for f in frames {
+            let n = UInt32(f.count)
+            buf += [UInt8(n & 0xFF), UInt8((n >> 8) & 0xFF), UInt8((n >> 16) & 0xFF), UInt8(n >> 24)]
+            buf += f
+        }
+        var off = 0
+        while off < buf.count {
+            let w = buf.withUnsafeBytes { write(1, $0.baseAddress! + off, buf.count - off) }
+            if w <= 0 { exit(0) }
+            off += w
+        }
+        outLock.unlock()
+    }
+    host.onLog = { fputs($0 + "\n", stderr) }
+    host.start()
+    var pending = [UInt8]()
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let r = chunk.withUnsafeMutableBytes { read(0, $0.baseAddress!, 65536) }
+        if r <= 0 { break }
+        pending += chunk[0..<r]
+        var frames = [[UInt8]]()
+        while pending.count >= 4 {
+            let n = Int(pending[0]) | Int(pending[1]) << 8 | Int(pending[2]) << 16 | Int(pending[3]) << 24
+            if pending.count < 4 + n { break }
+            frames.append(Array(pending[4..<(4 + n)]))
+            pending.removeFirst(4 + n)
+        }
+        host.send(frames)
+    }
+    host.stop()
     exit(0)
 }
 if args.first == "taptest" {

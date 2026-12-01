@@ -5,11 +5,13 @@ import process from 'node:process';
 const [wasmPath, binPath, doneHex] = process.argv.slice(2);
 let mem, table;
 const imports = { env: {
-  host_console: () => {}, host_log: () => {},
-  jit_install: (p, n) => {
+  host_console: () => {}, host_log: () => {}, host_net_tx: () => {}, host_event: () => {},
+  jit_install: (p, n, count) => {
     const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
     const inst = new WebAssembly.Instance(m, { env: { memory: mem, table } });
-    const idx = table.grow(1); table.set(idx, inst.exports.f); return idx;
+    const base = table.grow(count);
+    for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+    return base;
   } } };
 const wasi = new WASI({ version: 'preview1', args: ['e'], env: {}, preopens: { '/': '/' }, returnOnExit: true });
 const wrapped = {}; for (const [k, f] of Object.entries(wasi.wasiImport)) wrapped[k] = (...a) => f(...a);

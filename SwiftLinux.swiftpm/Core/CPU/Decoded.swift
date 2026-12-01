@@ -69,6 +69,9 @@ public struct DecodedPage {
     public var slots: UnsafeMutablePointer<DInst>? = nil
     /// Per slot: hit counter, or 0x8000_0000 | function index of translated code (JIT builds).
     public var jit: UnsafeMutablePointer<UInt32>? = nil
+    /// Incremented each time the page is (re)decoded; pending translations
+    /// made from older contents are dropped.
+    public var epoch: UInt32 = 0
 }
 
 enum Decoder {
@@ -452,6 +455,7 @@ extension Hart {
         e.pointee.key = key
         e.pointee.gen = gen
         e.pointee.ppn = Int32(ppn)
+        e.pointee.epoch &+= 1
         if ppn >= 0 {
             bus.codeFlags[ppn] |= codeBit
             purgeWriteTLB(page)
@@ -459,8 +463,26 @@ extension Hart {
         return slots
     }
 
+    /// Remember that a write-TLB entry now points at RAM page `ppn`.
+    @inline(__always) func noteWriteMapped(_ ppn: Int) {
+        if let m = writeMapped {
+            m[ppn] = 1
+        } else if bus.ramPages > 0 {
+            let m = UnsafeMutablePointer<UInt8>.allocate(capacity: bus.ramPages)
+            m.initialize(repeating: 0, count: bus.ramPages)
+            m[ppn] = 1
+            writeMapped = m
+        }
+    }
+
     /// Drop write-TLB entries for a page so that stores to it take the slow path.
     func purgeWriteTLB(_ page: UnsafeMutableRawPointer) {
+        let ppn = ramPageNumber(page)
+        if ppn >= 0 {
+            // Entries are only created by `storeSlow`, which marks the page.
+            guard let m = writeMapped, m[ppn] != 0 else { return }
+            m[ppn] = 0
+        }
         var set = 0
         while set < Hart.dataSets {
             let base = dataSet(set, write: true)
