@@ -86,12 +86,21 @@ extension Hart {
                 if fromJIT {
                     fromJIT = false
                     if v < 0x8000_0000 { bounceSlot = slot }
+                    #if JITPROFILE
+                    Hart.profile[v >= 0x8000_0000 ? 498 : 499] &+= 1
+                    if v < 0x8000_0000 { Hart.missProfile[pc, default: 0] &+= 1 }
+                    #endif
                 }
                 if v >= 0x8000_0000, jitDispatcher != 0, let cache = jitCache {
                     // Translated code for this entry point: remember it in the
                     // jump cache and let the dispatcher chain blocks from here.
+                    if bus.jitCodeDirty {
+                        bus.jitCodeDirty = false
+                        clearJITCache()
+                    }
                     let ctx = jitCtx
-                    let priv = UInt32(truncatingIfNeeded: s.pointee.priv)
+                    // Privilege level and jump cache generation (see clearJITCache).
+                    let priv = UInt32(truncatingIfNeeded: s.pointee.priv) | (jitCacheGen << 2)
                     let ce = cache + Int(truncatingIfNeeded: (pc &>> 1) & UInt64(JITCache.count - 1))
                     ce.pointee.pc = pc
                     ce.pointee.fn = v & 0x7FFF_FFFF
@@ -174,6 +183,12 @@ extension Hart {
                         continue run
                     }
                     // Left before its first instruction: interpret it.
+                    #if JITPROFILE
+                    if Hart.profile[505] < 30, let log = Hart.stepLog {
+                        Hart.profile[505] &+= 1
+                        log(String(format: "no progress at %llx priv %d raw %08x op %d", pc, Int(s.pointee.priv), slot.pointee.raw, Int(slot.pointee.op.rawValue)))
+                    }
+                    #endif
                     bounceSlot = slot
                 } else if v < jitThreshold {
                     jt[ji] = v &+ 1
@@ -1093,6 +1108,8 @@ extension Hart {
     nonisolated(unsafe) public static var stepLogCount = 0
     nonisolated(unsafe) public static var mismatchCount = 0
     nonisolated(unsafe) public static var stepLog: ((String) -> Void)? = nil
+    /// Untranslated code that translated code jumped to: pc -> count.
+    nonisolated(unsafe) public static var missProfile = [UInt64: Int]()
     #endif
     /// Entries of the indirect jump target hints (`jalrHints`).
     static let hintCount = 1024

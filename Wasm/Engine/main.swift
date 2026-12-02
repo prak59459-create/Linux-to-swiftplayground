@@ -314,6 +314,17 @@ public func engineExitProfile() {
 }
 #endif
 
+@_expose(wasm, "engine_miss_profile")
+public func engineMissProfile() {
+    var out = "[untranslated targets]\n"
+    for (pc, n) in Hart.missProfile.sorted(by: { $0.value > $1.value }).prefix(25) {
+        var info = ""
+        if let h = machine?.hart, let j = h.jitTableInfo(pc) { info = j }
+        out += String(format: "  %16llx %8d %@\n", pc, n, info)
+    }
+    log(out)
+}
+
 @_expose(wasm, "engine_profile")
 public func engineProfile(_ i: Int32) -> Double {
     if i == 2000 { return Double(machine?.hart.s.pointee.pc ?? 0) }

@@ -78,7 +78,7 @@ public final class Hart {
     var storeCheckMask: UInt8
     /// `Bus.codeFlags` bit for pages with translated code (JIT builds; they
     /// always have a single hart).
-    static let jitBit: UInt8 = 0x80
+    static let jitBit: UInt8 = Bus.jitBit
     /// Per RAM page: JIT table (see `jitTable`), and code generation / epoch.
     var jitTables: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
     var jitGens: UnsafeMutablePointer<UInt32>?
@@ -111,6 +111,8 @@ public final class Hart {
     public let jitCtx: UnsafeMutablePointer<JITContext>
     /// Jump cache for translated blocks (allocated with the first translation).
     var jitCache: UnsafeMutablePointer<JITCacheEntry>?
+    /// Generation of the jump cache (see clearJITCache).
+    var jitCacheGen: UInt32 = 1
     /// Function index of the dispatcher (0 = not created yet).
     var jitDispatcher: UInt32 = 0
     // Raw pointers to fields of `s` that other threads access atomically.
@@ -217,6 +219,9 @@ public final class Hart {
 
     /// Invalidate all cached translations.
     public func flushTLB() {
+        #if JITPROFILE
+        Hart.profile[507] &+= 1
+        #endif
         let p = UnsafeMutableRawPointer(tlb)
         // Setting every byte to 0xFF makes every tag UInt64.max (invalid).
         memset(p, 0xFF, tlbCount * MemoryLayout<TLBEntry>.stride)
@@ -243,20 +248,26 @@ public final class Hart {
     }
 
     /// Forget the jump cache entries of code in one virtual page (its mapping
-    /// changed). They all sit in one half of the cache.
+    /// changed). They all sit in one 2048-entry window of the cache.
     func clearJITCache(page vpn: UInt64) {
         guard let c = jitCache else { return }
-        let half = JITCache.count / 2
         let start = Int(truncatingIfNeeded: (vpn << 11) & UInt64(JITCache.count - 1))
-        for i in start..<(start + half) where (c[i].pc >> 12) == vpn {
+        for i in start..<(start + min(2048, JITCache.count)) where (c[i].pc >> 12) == vpn {
             c[i].pc = UInt64.max
         }
     }
 
     /// Forget all jump cache entries (translations or mappings changed).
     @inline(__always) func clearJITCache() {
-        if let c = jitCache {
+        // Entries carry the generation in their privilege field: a new
+        // generation invalidates them all without touching the cache.
+        jitCacheGen &+= 1
+        #if JITPROFILE
+        Hart.profile[506] &+= 1
+        #endif
+        if jitCacheGen >= 1 << 29, let c = jitCache {
             memset(UnsafeMutableRawPointer(c), 0xFF, JITCache.count * MemoryLayout<JITCacheEntry>.stride)
+            jitCacheGen = 1
         }
     }
 

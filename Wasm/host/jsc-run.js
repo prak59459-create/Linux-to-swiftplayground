@@ -44,7 +44,8 @@ function consoleOut(bytes) {
 }
 
 const u8 = () => new Uint8Array(mem.buffer);
-const dv = () => new DataView(mem.buffer);
+let dvCache = null;
+const dv = () => (dvCache && dvCache.buffer === mem.buffer) ? dvCache : (dvCache = new DataView(mem.buffer));
 const str = (p, n) => dec.decode(new Uint8Array(mem.buffer, p, n));
 const files = new Map();
 let nextFD = 4;
@@ -79,7 +80,7 @@ const wasi = {
   environ_sizes_get(a, b) { dv().setUint32(a, 0, true); dv().setUint32(b, 0, true); return 0; },
   environ_get() { return 0; },
   clock_res_get(id, p) { dv().setBigUint64(p, 1000n, true); return 0; },
-  clock_time_get(id, prec, p) { dv().setBigUint64(p, BigInt(Math.round(now() * 1e9)), true); return 0; },
+  clock_time_get(id, prec, p) { const ns = Math.round(now() * 1e9), hi = Math.floor(ns / 4294967296), d = dv(); d.setUint32(p, ns - hi * 4294967296, true); d.setUint32(p + 4, hi, true); return 0; },
   fd_write(fd, ptr, count, nw) {
     let total = 0;
     for (const [p, n] of iovs(ptr, count)) { if (fd <= 2) printErr(str(p, n)); total += n; }
@@ -220,6 +221,7 @@ const secs = now() - t0;
 const n = ex.engine_instructions();
 if (ex.engine_jit_stat) printErr(`[jit] ${(ex.engine_jit_stat(1) / 1e6).toFixed(1)} M instructions in translated code (${(100 * ex.engine_jit_stat(1) / ex.engine_instructions()).toFixed(1)}%), ${(ex.engine_jit_stat(0) / 1e6).toFixed(2)} M entries, ${(ex.engine_jit_stat(1) / Math.max(1, ex.engine_jit_stat(0))).toFixed(1)} per entry`);
 if (ex.engine_exit_profile) ex.engine_exit_profile();
+if (ex.engine_miss_profile) ex.engine_miss_profile();
 if (ex.engine_profile) {
   const rows = [];
   for (let i = 0; i < 384; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
@@ -227,9 +229,12 @@ if (ex.engine_profile) {
   steps.sort((a, b) => b[1] - a[1]);
   printErr('[jitStep by opcode] ' + steps.slice(0, 12).map(([o, v]) => '0x' + o.toString(16) + ':' + (v / 1e3).toFixed(0) + 'K').join(' '));
   printErr(`[translator] ${ex.engine_profile(504)} blocks, ${(ex.engine_profile(503) / 1e6).toFixed(0)} ms, ${(ex.engine_profile(503) / Math.max(1, ex.engine_profile(504)) / 1e3).toFixed(1)} us each`);
+  printErr(`[jump cache] cleared ${ex.engine_profile(506)} (flushTLB ${ex.engine_profile(507)}, fence.i ${ex.engine_profile(508)}, dropped translations ${ex.engine_profile(509)})`);
+  printErr(`[after dispatcher] target translated ${(ex.engine_profile(498)/1e3).toFixed(0)}K, not translated ${(ex.engine_profile(499)/1e3).toFixed(0)}K`);
   printErr(`[jit_tlb] read ${(ex.engine_profile(500) / 1e3).toFixed(0)}K write ${(ex.engine_profile(501) / 1e3).toFixed(0)}K failed ${(ex.engine_profile(502) / 1e3).toFixed(0)}K`);
   rows.sort((a, b) => b[1] - a[1]);
   printErr('[exits] ' + ['end','branch','jump','jalr','spec-miss','ret-miss','page','tlb','step','budget'].map((k,i)=>k+':'+(ex.engine_profile(3000+i)/1e6).toFixed(2)+'M').join(' '));
+  printErr('[dispatcher returns] ' + ['cache-miss','no-progress','stop','budget'].map((k,i)=>k+':'+(ex.engine_profile(3010+i)/1e3).toFixed(0)+'K').join(' ') + ` entries ${(ex.engine_jit_stat(0)/1e3).toFixed(0)}K`);
   printErr(`[pc] ${ex.engine_profile(2000).toString(16)}`);
   printErr(`[dispatcher] ${(ex.engine_profile(1000)/1e6).toFixed(2)} M block calls, ${(100*ex.engine_profile(1001)/Math.max(1,ex.engine_profile(1000))).toFixed(1)}% stay in the page, ${(ex.engine_jit_stat(1)/Math.max(1,ex.engine_profile(1000))).toFixed(1)} instructions per call`);
   printErr(`[decoded pages] evict ${ex.engine_profile(300)}, regen ${ex.engine_profile(301)}, fill ${ex.engine_profile(302)}`);

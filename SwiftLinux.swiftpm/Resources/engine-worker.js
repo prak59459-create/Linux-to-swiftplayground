@@ -95,7 +95,9 @@ const fds = new Map();   // fd -> { h, pos, size }
 let nextFD = 4;
 
 const u8 = () => new Uint8Array(mem.buffer);
-const dv = () => new DataView(mem.buffer);
+let dvCache = null;
+// One DataView for the memory (a new one is made only after the memory grew).
+const dv = () => (dvCache && dvCache.buffer === mem.buffer) ? dvCache : (dvCache = new DataView(mem.buffer));
 const str = (p, n) => new TextDecoder().decode(new Uint8Array(mem.buffer, p, n));
 
 function iovs(ptr, count) {
@@ -220,8 +222,11 @@ const wasi = {
   environ_get() { return E.SUCCESS; },
   clock_res_get(id, p) { dv().setBigUint64(p, 1000n, true); return E.SUCCESS; },
   clock_time_get(id, precision, p) {
+    // Called very often (the emulator's clock): no BigInt.
     const ms = id === 0 ? performance.timeOrigin + performance.now() : performance.now();
-    dv().setBigUint64(p, BigInt(Math.round(ms * 1e6)), true);
+    const ns = Math.round(ms * 1e6), hi = Math.floor(ns / 4294967296), d = dv();
+    d.setUint32(p, ns - hi * 4294967296, true);
+    d.setUint32(p + 4, hi, true);
     return E.SUCCESS;
   },
   fd_write(fd, ptr, count, nwritten) {

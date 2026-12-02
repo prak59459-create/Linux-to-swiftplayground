@@ -629,8 +629,10 @@ public final class Machine {
             }
         }
         var executed = 0
+        // Translated code runs longer stretches between timer checks.
+        let chunk = h.jitInstall != nil ? 65536 : 16384
         while executed < maxInstructions {
-            let n = h.execute(min(16384, maxInstructions - executed))
+            let n = h.execute(min(chunk, maxInstructions - executed))
             executed += n
             h.executed &+= UInt64(n)
             if idleRequestMs >= 0 {

@@ -378,7 +378,14 @@ struct BlockTranslator {
         var host: UInt32
         var genAddress: UInt32
         var gen: UInt32
+        /// Virtual page of the target as translated: every check of the same
+        /// page gives the same answer during one run of the block.
+        var vpage: UInt64 = 0
     }
+    /// i32 local per checked page (vpage): set once its check passed.
+    var guardFlags = [UInt64: UInt32]()
+    /// Instructions that cross into the next page: index -> check of that page.
+    var splitGuard = [Int: CrossGuard]()
 
     /// What the translator needs from the emulator.
     struct Source {
@@ -446,6 +453,10 @@ struct BlockTranslator {
         }
         for (r, k) in caches where groupHost[2 * r + k] != 0 {
             groupHost[2 * r + k] = host
+            host += 1
+        }
+        for g in (Array(crossings.values) + Array(splitGuard.values)).sorted(by: { $0.vpage < $1.vpage }) where guardFlags[g.vpage] == nil {
+            guardFlags[g.vpage] = host
             host += 1
         }
         numCacheI32 = host - next
@@ -605,7 +616,7 @@ struct BlockTranslator {
             if rd > 0 && rd < 32 { open[2 * rd] = -1; open[2 * rd + 1] = -1 }
         }
         for k in 0..<n where groupLeader[k] == k {
-            if members[k] == 0 {
+            if members[k] < 2 {
                 groupLeader[k] = -1
             } else {
                 groupSpan[k] = groupEnd[k] - groupMin[k]
@@ -769,8 +780,13 @@ struct BlockTranslator {
     /// The block continues at the address in lA, in another page: leave
     /// unless the instruction TLB maps it to the same RAM page as when it was
     /// translated and the code there has not changed.
-    mutating func crossGuard(_ g: CrossGuard, count: Int) {
+    mutating func crossGuard(_ g: CrossGuard, count: Int, exitOffset: Int32? = nil) {
         let L = BlockTranslator.self
+        // Checked once per run of the block (locals start at 0).
+        let flag = guardFlags[g.vpage]!
+        w.get(flag); w.op(W.i32eqz)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
         w.get(L.lCtx); w.load(W.i32load, align: 2, offset: ctxXT)
         w.get(L.lA); w.i64const(12); w.op(W.i64shrU)
         w.op(W.i32wrap); w.i32const(1023); w.op(W.i32and)
@@ -789,7 +805,14 @@ struct BlockTranslator {
         w.op(W.if_); w.byte(W.void)
         loopDepth += 1
         exitKind = 6
-        exit(count: count) { w in w.get(L.lA) }
+        if let o = exitOffset {
+            exitAt(count, pcOffset: o)
+        } else {
+            exit(count: count) { w in w.get(L.lA) }
+        }
+        loopDepth -= 1
+        w.op(W.end)
+        w.i32const(1); w.set(flag)
         loopDepth -= 1
         w.op(W.end)
     }
@@ -862,14 +885,14 @@ struct BlockTranslator {
         func guardFor(_ p: CodePageInfo) -> CrossGuard {
             return CrossGuard(host: UInt32(truncatingIfNeeded: UInt(bitPattern: p.host)),
                               genAddress: UInt32(truncatingIfNeeded: UInt(bitPattern: src.codeGen + p.ppn)),
-                              gen: p.gen)
+                              gen: p.gen, vpage: p.vp)
         }
         while t.insts.count < maxInstructions {
             let va = base &+ UInt64(bitPattern: Int64(off))
             let vp = va >> 12
             // Straight-line code that runs into another page is not followed.
             if vp != segPage { break }
-            let d: DInst
+            var d: DInst
             if vp == startPage {
                 let i = Int(va & 0xFFF) >> 1
                 if src.slots[i].op == .undecoded { src.decode(i) }
@@ -878,10 +901,19 @@ struct BlockTranslator {
                 guard let p = codePage(vp) else { break }
                 d = Decoder.decodeInstruction(p.host, Int(va & 0xFFF))
             }
+            if d.len == 4 && (va & 0xFFF) > 0xFFC {
+                // A 4-byte instruction that crosses into the next page: decode
+                // it with that page (checked before the instruction runs).
+                guard src.follow, let here = codePage(vp), let next = codePage(vp + 1) else { break }
+                let lo = UInt32((here.host + Int(va & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee)
+                let hi = UInt32(next.host.assumingMemoryBound(to: UInt16.self).pointee)
+                let inst = lo | (hi << 16)
+                d = Decoder.decode(inst, raw: inst, len: 4)
+                if d.op == .jal || d.op == .jalr { break }
+                t.splitGuard[t.insts.count] = guardFor(next)
+                if next.ppn >= 0 { t.deps.insert(next.ppn) }
+            }
             if !supported(d.op) {
-                // A 4-byte instruction that crosses into the next page is only
-                // half decoded: the interpreter runs it.
-                if d.len == 4 && (va & 0xFFF) > 0xFFC { break }
                 let fp = src.fRegs != 0 ? fpKind(d) : 0
                 if fp == 0 && (viaHelperClass(d) & src.helper) == 0 { break }
                 if fp == 1 {
@@ -1204,6 +1236,9 @@ struct BlockTranslator {
         if t.numCacheI32 > 0 { body.u32(t.numCacheI32); body.byte(W.i32) }
         if t.usesF64 { body.u32(BlockTranslator.numF64Locals); body.byte(0x7C) }
         body.bytes += t.w.bytes
+        if let log = src.log {
+            log("body " + body.bytes.map { String(format: "%02x", $0) }.joined())
+        }
         return (body.bytes, Array(t.deps))
     }
 
@@ -1379,7 +1414,19 @@ struct BlockTranslator {
         w.load(W.i64load, align: 3, offset: 0); w.get(5); w.op(W.i64ne)
         w.get(3); w.load(W.i32load, align: 2, offset: ePriv); w.get(9); w.op(W.i32ne)
         w.op(W.i32or)
+        #if JITPROFILE
+        // Count why the dispatcher returns (exitStats[10...13]).
+        func count(_ k: UInt32, _ w: inout WasmWriter) {
+            let ctxStats = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.exitStats)!)
+            w.get(0); w.load(W.i32load, align: 2, offset: ctxStats)
+            w.get(0); w.load(W.i32load, align: 2, offset: ctxStats)
+            w.load(W.i64load, align: 3, offset: 8 * k); w.i64const(1); w.op(W.i64add)
+            w.store(W.i64store, align: 3, offset: 8 * k)
+        }
+        w.op(W.if_); w.byte(W.void); count(10, &w); w.op(W.br); w.u32(2); w.op(W.end)
+        #else
         w.op(W.brIf); w.u32(1)
+        #endif
         // (n, pc) = call_indirect(entry.fn)(ctx, x, rTLB, wTLB, limit - total, pc)
         w.get(0); w.get(6); w.get(7); w.get(8)
         w.get(2); w.get(1); w.op(W.i32sub)
@@ -1393,12 +1440,22 @@ struct BlockTranslator {
         w.get(0); w.get(0); w.load(W.i64load, align: 3, offset: ctxCalls); w.i64const(1); w.op(W.i64add)
         w.store(W.i64store, align: 3, offset: ctxCalls)
         #endif
+        #if JITPROFILE
+        w.op(W.i32eqz); w.op(W.if_); w.byte(W.void); count(11, &w); w.op(W.br); w.u32(2); w.op(W.end)
+        w.get(1); w.get(4); w.op(W.i32add); w.set(1)
+        w.get(0); w.load(W.i32load, align: 2, offset: ctxStop)
+        w.op(W.if_); w.byte(W.void); count(12, &w); w.op(W.br); w.u32(2); w.op(W.end)
+        w.get(1); w.get(2); w.op(W.i32ltS)
+        w.op(W.brIf); w.u32(0)
+        count(13, &w)
+        #else
         w.op(W.i32eqz); w.op(W.brIf); w.u32(1)  // no progress: back to the interpreter
         w.get(1); w.get(4); w.op(W.i32add); w.set(1)
         w.get(0); w.load(W.i32load, align: 2, offset: ctxStop)
         w.op(W.brIf); w.u32(1)                  // jitStep asked to stop
         w.get(1); w.get(2); w.op(W.i32ltS)
         w.op(W.brIf); w.u32(0)                  // budget left: next block
+        #endif
         w.op(W.end)                             // loop
         w.op(W.end)                             // block
         w.get(0); w.get(5); w.store(W.i64store, align: 3, offset: ctxPC)
@@ -1441,6 +1498,12 @@ struct BlockTranslator {
     }
 
     mutating func immop(_ d: DInst, _ op: UInt8) {
+        if op == W.i64add && (d.rs1 == 0 || d.imm == 0) {
+            // li / mv
+            if d.rs1 == 0 { w.i64const(Int64(d.imm)) } else { readReg(Int(d.rs1)) }
+            writeReg(Int(d.rd))
+            return
+        }
         readReg(Int(d.rs1)); w.i64const(Int64(d.imm)); w.op(op); writeReg(Int(d.rd))
     }
 
@@ -1643,21 +1706,47 @@ struct BlockTranslator {
             // First access of the group: one check for the whole offset range.
             let lo = groupMin[pos], span = Int(groupSpan[pos])
             let vb = pageVP[2 * r + k], hp = pageHost[2 * r + k]
+            let delta = Int32(d.imm - lo)
             readReg(r); w.i64const(Int64(lo)); w.op(W.i64add); w.set(L.lAddr)
             w.get(L.lAddr); w.get(vb); w.op(W.i64sub); w.tee(L.lB)
             w.i64const(Int64(4096 - span)); w.op(W.i64gtU)
-            w.op(W.if_); w.byte(W.void)
+            w.op(W.if_); w.byte(W.i32)
             loopDepth += 1
+            w.get(L.lAddr); w.op(W.i32wrap); w.i32const(0xFFF); w.op(W.i32and)
+            w.i32const(Int32(4096 - span)); w.op(0x4B)                  // i32.gt_u
+            w.op(W.if_); w.byte(W.i32)
+            loopDepth += 1
+            // The range crosses into the next page: this access alone, and
+            // the rest of the group leaves the block (gh = 0).
+            w.i32const(0); w.set(gh)
+            address(d)
+            tlbLookup(write: write, size: size, index: index, off: off)
+            w.get(L.lHost)
+            w.op(W.else_)
             tlbLookup(write: write, size: span, index: index, off: off)
-            loopDepth -= 1
             w.get(L.lAddr); w.i64const(-4096); w.op(W.i64and); w.set(vb)
             w.get(L.lHost); w.get(L.lAddr); w.op(W.i32wrap); w.i32const(0xFFF); w.op(W.i32and); w.op(W.i32sub)
             w.set(hp)
-            w.get(L.lHost); w.set(gh)
-            w.op(W.else_)
-            w.get(hp); w.get(L.lB); w.op(W.i32wrap); w.op(W.i32add); w.set(gh)
+            w.get(L.lHost); w.tee(gh)
+            w.i32const(delta); w.op(W.i32add)
+            loopDepth -= 1
             w.op(W.end)
+            w.op(W.else_)
+            w.get(hp); w.get(L.lB); w.op(W.i32wrap); w.op(W.i32add); w.tee(gh)
+            w.i32const(delta); w.op(W.i32add)
+            loopDepth -= 1
+            w.op(W.end)
+            return 0
         }
+        // Later access of the group: leave if the group's range crossed a
+        // page (rare; the leader made progress).
+        w.get(gh); w.op(W.i32eqz)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
+        exitKind = 7
+        exitAt(index, pcOffset: off)
+        loopDepth -= 1
+        w.op(W.end)
         w.get(gh)
         return UInt32(d.imm - groupMin[leader])
     }
@@ -1940,6 +2029,11 @@ struct BlockTranslator {
         let cnt = count ?? index
         curOff = off
         curIndex = index
+        if index >= 0, let g = splitGuard[index] {
+            // The instruction's second half is in the next page.
+            w.get(BlockTranslator.lPC); w.i64const(Int64(off) + 2); w.op(W.i64add); w.set(BlockTranslator.lA)
+            crossGuard(g, count: index, exitOffset: off)
+        }
         if !BlockTranslator.supported(d.op) {
             let fp = fRegs != 0 ? BlockTranslator.fpKind(d) : 0
             if fp == 1 {

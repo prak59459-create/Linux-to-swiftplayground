@@ -495,11 +495,19 @@ extension Hart {
     /// to re-check its current page. Stores by other harts are not tracked:
     /// with several harts everything decoded is dropped.
     public func fenceI() {
+        #if JITPROFILE
+        Hart.profile[508] &+= 1
+        #endif
         if smp {
             flushDecodedCode()
         } else {
+            // Translations of pages this hart stored to are already dropped;
+            // pages written by devices are noted by the bus.
             s.pointee.decBase = UInt64.max
-            clearJITCache()
+            if bus.jitCodeDirty {
+                bus.jitCodeDirty = false
+                clearJITCache()
+            }
         }
     }
 
@@ -612,6 +620,9 @@ extension Hart {
     }
 
     private func resetJITTable(_ t: UnsafeMutablePointer<UInt32>, _ ppn: Int) {
+        #if JITPROFILE
+        Hart.profile[509] &+= 1
+        #endif
         jitCodeEpoch &+= 1
         memset(UnsafeMutableRawPointer(t), 0, Decoder.slotsPerPage * 4)
         let gens = jitGens!
@@ -723,6 +734,16 @@ extension Hart {
         if ppn < 0 { return nil }
         return (page, ppn, bus.codeGen[ppn])
     }
+
+    #if JITPROFILE
+    /// Debugging: the JIT table state and instruction at a virtual address.
+    public func jitTableInfo(_ va: UInt64) -> String? {
+        guard let cp = jitCodePage(va), let tables = jitTables, let t = tables[cp.ppn] else { return nil }
+        let i = Int(va & 0xFFF) >> 1
+        let d = Decoder.decodeInstruction(cp.host, Int(va & 0xFFF))
+        return String(format: "jit %08x op %d raw %08x", t[i], Int(d.op.rawValue), d.raw)
+    }
+    #endif
 
     /// Translation epoch of a RAM page (see `PendingBlock`).
     func jitEpoch(_ ppn: Int) -> UInt32 {
