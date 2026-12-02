@@ -95,7 +95,9 @@ const fds = new Map();   // fd -> { h, pos, size }
 let nextFD = 4;
 
 const u8 = () => new Uint8Array(mem.buffer);
-const dv = () => new DataView(mem.buffer);
+let dvCache = null;
+// One DataView for the memory (a new one is made only after the memory grew).
+const dv = () => (dvCache && dvCache.buffer === mem.buffer) ? dvCache : (dvCache = new DataView(mem.buffer));
 const str = (p, n) => new TextDecoder().decode(new Uint8Array(mem.buffer, p, n));
 
 function iovs(ptr, count) {
@@ -220,8 +222,11 @@ const wasi = {
   environ_get() { return E.SUCCESS; },
   clock_res_get(id, p) { dv().setBigUint64(p, 1000n, true); return E.SUCCESS; },
   clock_time_get(id, precision, p) {
+    // Called very often (the emulator's clock): no BigInt.
     const ms = id === 0 ? performance.timeOrigin + performance.now() : performance.now();
-    dv().setBigUint64(p, BigInt(Math.round(ms * 1e6)), true);
+    const ns = Math.round(ms * 1e6), hi = Math.floor(ns / 4294967296), d = dv();
+    d.setUint32(p, ns - hi * 4294967296, true);
+    d.setUint32(p + 4, hi, true);
     return E.SUCCESS;
   },
   fd_write(fd, ptr, count, nwritten) {
@@ -416,10 +421,33 @@ const env = {
     netOut.push(b64encode(new Uint8Array(mem.buffer, p, n)));
     if (netOut.length >= 64) flushOutput();
   },
+  jit_install_async(p, n, count, token) {
+    // Compile in the background; the emulator keeps interpreting meanwhile.
+    const bytes = new Uint8Array(mem.buffer, p, n).slice();
+    WebAssembly.compile(bytes).then((m) => {
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+      if (tableFree < count) {
+        const grow = Math.max(1024, count);
+        tableNext = table.grow(grow);
+        tableFree = grow;
+      }
+      const base = tableNext;
+      for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+      tableNext += count;
+      tableFree -= count;
+      jitBlocks += count;
+      jitBytes += n;
+      ex.engine_jit_done(token, base);
+    }, (e) => {
+      log('jit: ' + e);
+      ex.engine_jit_done(token, 0);
+    });
+    return 1;
+  },
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);
@@ -561,7 +589,7 @@ async function start(config) {
     mem = ex.memory;
     table = ex.__indirect_function_table;
     ex._initialize();
-    const json = new TextEncoder().encode(JSON.stringify(config));
+    const json = new TextEncoder().encode(JSON.stringify(Object.assign({ jitAsync: true }, config)));
     let rc = -1;
     withBytes(json, (p, n) => { rc = ex.engine_init(p, n); });
     if (rc !== 0) { stopped('engine_init failed (' + rc + ')'); return; }

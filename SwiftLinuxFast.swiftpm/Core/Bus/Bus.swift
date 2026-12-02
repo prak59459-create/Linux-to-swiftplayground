@@ -138,12 +138,19 @@ public final class Bus {
         let last = Int((end &- 1) >> 12)
         while p <= last {
             if codeFlags[p] != 0 {
+                if (codeFlags[p] & Bus.jitBit) != 0 { jitCodeDirty = true }
                 codeFlags[p] = 0
                 codeGen[p] &+= 1
             }
             p += 1
         }
     }
+
+    /// codeFlags bit of pages with translated code (Hart.jitBit).
+    static let jitBit: UInt8 = 0x80
+    /// A device overwrote a page with translated code: jump caches must be
+    /// cleared before translated code runs again.
+    public var jitCodeDirty = false
 
     /// Mark a RAM page's code as changed.
     public func bumpCodeGen(_ ppn: Int) {

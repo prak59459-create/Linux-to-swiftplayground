@@ -89,6 +89,23 @@ func overflowS(_ negative: Bool, _ rm: UInt64) -> Float {
     }
 }
 
+/// Exact product a * b = hi + lo (Dekker), for |a|, |b| in [2^-450, 2^450):
+/// no overflow, and no underflow of lo. Much faster than `fma` on hosts
+/// without a fused multiply-add instruction (WebAssembly).
+@inline(__always) func exactProduct(_ a: Double, _ b: Double) -> (Double, Double) {
+    let p = a * b
+    let ta = 134217729.0 * a, tb = 134217729.0 * b
+    let ah = ta - (ta - a), bh = tb - (tb - b)
+    let al = a - ah, bl = b - bh
+    return (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// Whether exactProduct is exact for these operands (both finite and nonzero).
+@inline(__always) func exactProductSafe(_ a: Double, _ b: Double) -> Bool {
+    let ea = Int((a.bitPattern >> 52) & 0x7FF), eb = Int((b.bitPattern >> 52) & 0x7FF)
+    return ea > 1023 - 450 && ea < 1023 + 450 && eb > 1023 - 450 && eb < 1023 + 450
+}
+
 extension Hart {
 
     // MARK: - Register access
@@ -167,7 +184,7 @@ extension Hart {
             if a.isFinite && b.isFinite { fl |= FFlag.OF | FFlag.NX; r = overflowD(r.sign == .minus, rm) }
             return (r, fl)
         }
-        let err = (-r).addingProduct(a, b)
+        let err = exactProductSafe(a, b) ? exactProduct(a, b).1 : (-r).addingProduct(a, b)
         if err != 0 || (r == 0 && a != 0 && b != 0) {
             fl |= FFlag.NX
             if r == 0 {
@@ -231,6 +248,31 @@ extension Hart {
     }
 
     func fmaD(_ a: Double, _ b: Double, _ c: Double, _ rm: UInt64) -> (Double, UInt64) {
+        let ec = Int((c.bitPattern >> 52) & 0x7FF)
+        if exactProductSafe(a, b) && (c == 0 || (ec > 1023 - 900 && ec < 1023 + 1000)) {
+            // Emulated FMA (Boldo & Melquiond): exact product, exact sum of its
+            // high part and c, low parts rounded to odd, then one rounding.
+            let (p, pe) = exactProduct(a, b)
+            let th = c + p
+            let bb = th - c
+            let tl = (c - (th - bb)) + (p - bb)
+            var v = tl + pe
+            let vb = v - tl
+            let ve = (tl - (v - vb)) + (pe - vb)
+            if ve != 0 && (v.bitPattern & 1) == 0 {
+                v = Double(bitPattern: (ve > 0) == (v > 0) ? v.bitPattern &+ 1 : v.bitPattern &- 1)
+            }
+            var r = th + v
+            var fl: UInt64 = 0
+            // Residual exact - r (as in the general case below).
+            let resid = ((th - r) + tl) + pe
+            if resid != 0 {
+                fl |= FFlag.NX
+                r = adjustD(r, resid, rm)
+                if r.isSubnormal { fl |= FFlag.UF }
+            }
+            return (r, fl)
+        }
         var fl: UInt64 = 0
         if a.isSignalingNaN || b.isSignalingNaN || c.isSignalingNaN { fl |= FFlag.NV }
         if (a.isInfinite && b == 0) || (a == 0 && b.isInfinite) { fl |= FFlag.NV }

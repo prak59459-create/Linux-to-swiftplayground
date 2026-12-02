@@ -61,17 +61,34 @@ public final class Hart {
     /// is faster through the interpreter).
     public var jitHelper = 1 | 2 | 8 | 16
     /// Translate side paths for branches out of blocks (experimental).
-    public var jitSidePaths = false
+    public var jitSidePaths = true
     /// Blocks follow jumps into other pages and indirect jumps.
     public var jitFollow = true
+    /// Translate floating-point instructions (loads, stores and moves inline,
+    /// arithmetic through jitFP).
+    public var jitFloat = true
+    /// Translate loops inside blocks and calls again (see BlockTranslator.Source).
+    public var jitInnerLoops = 3
+    /// See jitDebugSelect.
+    public var jitDebug: [Int] = []
+    /// Blocks checked against the interpreter (profiling builds, see jitDebug).
+    var jitVerifyBlocks = Set<UInt64>()
+    var jitVerifyCount = 0
     /// Bits of `Bus.codeFlags` that make this hart's stores take the slow path.
     var storeCheckMask: UInt8
     /// `Bus.codeFlags` bit for pages with translated code (JIT builds; they
     /// always have a single hart).
-    static let jitBit: UInt8 = 0x80
+    static let jitBit: UInt8 = Bus.jitBit
     /// Per RAM page: JIT table (see `jitTable`), and code generation / epoch.
     var jitTables: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
     var jitGens: UnsafeMutablePointer<UInt32>?
+    /// Starts compiling a module with translated blocks in the background
+    /// (bytes, length, number of functions, token); the host later calls
+    /// `jitCompiled(token:base:)`. Returns false if it cannot.
+    public var jitInstallAsync: ((UnsafeRawPointer, Int, Int, UInt32) -> Bool)?
+    /// Translations being compiled in the background, by token.
+    var jitInFlight: [UInt32: [PendingBlock]] = [:]
+    var jitNextToken: UInt32 = 0
     /// Translations waiting to be compiled together (see `queueBlock`).
     var jitPending: [PendingBlock] = []
     var jitPendingBytes = 0
@@ -94,6 +111,8 @@ public final class Hart {
     public let jitCtx: UnsafeMutablePointer<JITContext>
     /// Jump cache for translated blocks (allocated with the first translation).
     var jitCache: UnsafeMutablePointer<JITCacheEntry>?
+    /// Generation of the jump cache (see clearJITCache).
+    var jitCacheGen: UInt32 = 1
     /// Function index of the dispatcher (0 = not created yet).
     var jitDispatcher: UInt32 = 0
     // Raw pointers to fields of `s` that other threads access atomically.
@@ -200,6 +219,9 @@ public final class Hart {
 
     /// Invalidate all cached translations.
     public func flushTLB() {
+        #if JITPROFILE
+        Hart.profile[507] &+= 1
+        #endif
         let p = UnsafeMutableRawPointer(tlb)
         // Setting every byte to 0xFF makes every tag UInt64.max (invalid).
         memset(p, 0xFF, tlbCount * MemoryLayout<TLBEntry>.stride)
@@ -222,13 +244,30 @@ public final class Hart {
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
         s.pointee.decBase = UInt64.max
-        clearJITCache()
+        clearJITCache(page: vpn)
+    }
+
+    /// Forget the jump cache entries of code in one virtual page (its mapping
+    /// changed). They all sit in one 2048-entry window of the cache.
+    func clearJITCache(page vpn: UInt64) {
+        guard let c = jitCache else { return }
+        let start = Int(truncatingIfNeeded: (vpn << 11) & UInt64(JITCache.count - 1))
+        for i in start..<(start + min(2048, JITCache.count)) where (c[i].pc >> 12) == vpn {
+            c[i].pc = UInt64.max
+        }
     }
 
     /// Forget all jump cache entries (translations or mappings changed).
     @inline(__always) func clearJITCache() {
-        if let c = jitCache {
+        // Entries carry the generation in their privilege field: a new
+        // generation invalidates them all without touching the cache.
+        jitCacheGen &+= 1
+        #if JITPROFILE
+        Hart.profile[506] &+= 1
+        #endif
+        if jitCacheGen >= 1 << 29, let c = jitCache {
             memset(UnsafeMutableRawPointer(c), 0xFF, JITCache.count * MemoryLayout<JITCacheEntry>.stride)
+            jitCacheGen = 1
         }
     }
 

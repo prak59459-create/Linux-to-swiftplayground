@@ -442,7 +442,8 @@ extension Hart {
         var end = DInst()
         end.op = .pageEnd
         slots[Decoder.slotsPerPage] = end
-        clearJITCache()
+        // (The jump cache stays: translations belong to RAM pages, not to
+        // decoded pages, and are dropped separately when code changes.)
         e.pointee.key = key
         e.pointee.gen = gen
         e.pointee.ppn = Int32(ppn)
@@ -494,11 +495,19 @@ extension Hart {
     /// to re-check its current page. Stores by other harts are not tracked:
     /// with several harts everything decoded is dropped.
     public func fenceI() {
+        #if JITPROFILE
+        Hart.profile[508] &+= 1
+        #endif
         if smp {
             flushDecodedCode()
         } else {
+            // Translations of pages this hart stored to are already dropped;
+            // pages written by devices are noted by the bus.
             s.pointee.decBase = UInt64.max
-            clearJITCache()
+            if bus.jitCodeDirty {
+                bus.jitCodeDirty = false
+                clearJITCache()
+            }
         }
     }
 
@@ -554,10 +563,18 @@ extension Hart {
     /// leave and let the interpreter do the access (fault, device memory,
     /// stores to pages with decoded or translated code).
     public func jitTLBFill(_ va: UInt64, write: Bool) -> UInt {
+        #if JITPROFILE
+        Hart.profile[write ? 501 : 500] &+= 1
+        #endif
         suppressFaults = true
         let pa = translate(va, write ? Hart.accStore : Hart.accLoad)
         suppressFaults = false
-        guard let p = pa, let hp = bus.hostPointer(p) else { return 0 }
+        guard let p = pa, let hp = bus.hostPointer(p) else {
+            #if JITPROFILE
+            Hart.profile[502] &+= 1
+            #endif
+            return 0
+        }
         let page = hp - Int(truncatingIfNeeded: p & 0xFFF)
         if write {
             guard bus.isWritableRAM(p) else { return 0 }
@@ -603,6 +620,9 @@ extension Hart {
     }
 
     private func resetJITTable(_ t: UnsafeMutablePointer<UInt32>, _ ppn: Int) {
+        #if JITPROFILE
+        Hart.profile[509] &+= 1
+        #endif
         jitCodeEpoch &+= 1
         memset(UnsafeMutableRawPointer(t), 0, Decoder.slotsPerPage * 4)
         let gens = jitGens!
@@ -624,7 +644,7 @@ extension Hart {
     /// mstatus bits that select TLBs or enable interrupts: translated code
     /// stops when an instruction run by `jitStep` changes them.
     static let jitWatchedStatus: UInt64 = MStatus.SIE | MStatus.MIE | MStatus.SPP | MStatus.MPP |
-        MStatus.MPRV | MStatus.SUM | MStatus.MXR
+        MStatus.MPRV | MStatus.SUM | MStatus.MXR | MStatus.FS
 
     /// Translated code reached an instruction it leaves to the interpreter
     /// (CSR access, atomics, floating point...): run that one instruction.
@@ -656,6 +676,11 @@ extension Hart {
         st.pointee.pc = pc
         #if JITPROFILE
         let before = (x[1], x[2], x[10], x[11], x[12], x[13], x[14], x[15])
+        Hart.profile[384 + Int(raw & 0x7F) % 112] &+= 1
+        if (raw & 0x7F) == 0x03, Hart.profile[511] < 12, let log = Hart.stepLog {
+            Hart.profile[511] &+= 1
+            log(String(format: "jitStep op pc=%llx raw=%08x", pc, raw))
+        }
         #endif
         _ = executeLegacy(1)
         // Writes to x0 land in x[0], which everything else reads as zero.
@@ -681,6 +706,22 @@ extension Hart {
         return 1
     }
 
+    /// Floating-point arithmetic, conversion or comparison reached by
+    /// translated code (see BlockTranslator.fpStep): run it directly.
+    /// Returns 0 to continue, 1 when the instruction trapped (jitCtx.pc is
+    /// then the next pc).
+    public func jitFP(_ pc: UInt64, _ inst: UInt32) -> Int32 {
+        let st = s
+        st.pointee.pc = pc
+        executeFP(inst, inst, 4)
+        x[0] = 0
+        if st.pointee.pc == pc &+ 4 && !st.pointee.breakBatch { return 0 }
+        jitCtx.pointee.pc = st.pointee.pc
+        jitCtx.pointee.stop = 1
+        jitResync = true
+        return 1
+    }
+
     /// Host page and code generation of the RAM page holding the code at
     /// virtual address `va` (for translations that continue into it), or nil.
     func jitCodePage(_ va: UInt64) -> (host: UnsafeMutableRawPointer, ppn: Int, gen: UInt32)? {
@@ -693,6 +734,16 @@ extension Hart {
         if ppn < 0 { return nil }
         return (page, ppn, bus.codeGen[ppn])
     }
+
+    #if JITPROFILE
+    /// Debugging: the JIT table state and instruction at a virtual address.
+    public func jitTableInfo(_ va: UInt64) -> String? {
+        guard let cp = jitCodePage(va), let tables = jitTables, let t = tables[cp.ppn] else { return nil }
+        let i = Int(va & 0xFFF) >> 1
+        let d = Decoder.decodeInstruction(cp.host, Int(va & 0xFFF))
+        return String(format: "jit %08x op %d raw %08x", t[i], Int(d.op.rawValue), d.raw)
+    }
+    #endif
 
     /// Translation epoch of a RAM page (see `PendingBlock`).
     func jitEpoch(_ ppn: Int) -> UInt32 {
