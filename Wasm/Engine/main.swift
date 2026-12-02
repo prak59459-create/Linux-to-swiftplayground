@@ -159,6 +159,13 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
             bytes.withUnsafeBufferPointer { hostConsole($0.baseAddress!, Int32($0.count)) }
         }
         m.onLog = { s in log(s) }
+        let gotMB = Int(m.ram.size >> 20)
+        if gotMB < mc.memoryMB {
+            let note = "JIT エンジンで使えるメモリは \(gotMB) MB です（設定は \(mc.memoryMB) MB）。足りない場合はエンジンを「ネイティブ」にしてください。"
+            log(note)
+            let text = Array("\r\n[SwiftLinux] \(note)\r\n".utf8)
+            text.withUnsafeBufferPointer { hostConsole($0.baseAddress!, Int32($0.count)) }
+        }
         if let t = cfg.jitThreshold, t > 0 { m.hart.jitThreshold = UInt32(min(t, 1 << 20)) }
         if let hp = cfg.jitHelper { m.hart.jitHelper = hp }
         if let sp = cfg.jitSidePaths { m.hart.jitSidePaths = sp }

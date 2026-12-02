@@ -19,6 +19,8 @@ public final class MemoryRegion {
     public let readOnly: Bool
     private let ownsMemory: Bool
     private let mapped: Bool
+    /// Known to be all zero (fresh memory the guest has not run on yet).
+    private var pristine = true
 
     /// Allocate zero-filled memory lazily (pages are committed on first touch).
     public init(base: UInt64, size: UInt64, readOnly: Bool = false) {
@@ -44,6 +46,45 @@ public final class MemoryRegion {
         self.ownsMemory = true
     }
 
+    /// Memory that is already zero and stays allocated for the life of the
+    /// process (see `reserveLinear`).
+    public init(base: UInt64, size: UInt64, zeroedHost: UnsafeMutableRawPointer) {
+        self.base = base
+        self.size = size
+        self.readOnly = false
+        self.host = zeroedHost
+        self.ownsMemory = false
+        self.mapped = false
+    }
+
+    #if os(WASI)
+    /// Largest guest RAM of the WebAssembly build: offsets into it must fit
+    /// in Int, which is 32 bits there.
+    public static let linearLimit: UInt64 = 2016 << 20
+
+    /// Guest RAM straight from the WebAssembly memory, up to `bytes` (at
+    /// least `minimum`), in 256 MB steps: fresh memory is already zero, so the
+    /// host commits pages only when the guest touches them (a malloc would
+    /// clear, and so commit, all of it). Returns the start and the size
+    /// obtained, or nil.
+    public static func reserveLinear(upTo bytes: UInt64, minimum: UInt64) -> (UnsafeMutableRawPointer, UInt64)? {
+        let page: UInt64 = 65536
+        let step: UInt64 = 256 << 20
+        let want = (min(bytes, linearLimit) + page - 1) / page * page
+        var start: UnsafeMutableRawPointer? = nil
+        var got: UInt64 = 0
+        while got < want {
+            let n = min(step, want - got)
+            guard let p = sbrk(Int(n)), p != UnsafeMutableRawPointer(bitPattern: -1) else { break }
+            if let s = start, p != s + Int(got) { break }
+            if start == nil { start = p }
+            got += n
+        }
+        guard let s = start, got >= minimum else { return nil }
+        return (s, got)
+    }
+    #endif
+
     deinit {
         if ownsMemory {
             #if os(Linux) || canImport(Darwin)
@@ -59,6 +100,11 @@ public final class MemoryRegion {
 
     /// Zero the whole region (used on reset) and give the pages back to the OS.
     public func clear() {
+        if pristine {
+            // Still zero: clearing would only commit every page.
+            pristine = false
+            return
+        }
         #if os(Linux) || canImport(Darwin)
         if mapped {
             // Replace the mapping with fresh zero pages at the same address. This

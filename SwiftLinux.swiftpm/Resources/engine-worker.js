@@ -469,7 +469,7 @@ const env = {
 };
 
 function withBytes(bytes, fn) {
-  const p = ex.engine_alloc(bytes.length);
+  const p = ex.engine_alloc(bytes.length) >>> 0;
   u8().set(bytes, p);
   fn(p, bytes.length);
   ex.engine_free(p);
@@ -533,7 +533,7 @@ function displayTick() {
   d.timer = 0;
   if (!running) return;
   if (d.busy || paused) { scheduleDisplay(); return; }
-  const p = ex.engine_fb();
+  const p = ex.engine_fb() >>> 0;
   if (!p) { scheduleDisplay(); return; }
   const w = d.w, h = d.h;
   const fb = new Uint32Array(mem.buffer, p, w * h);
@@ -584,7 +584,17 @@ async function start(config) {
     if (!res.ok) throw new Error('engine.wasm: HTTP ' + res.status);
     const bytes = await res.arrayBuffer();
     const module = await WebAssembly.compile(bytes);
-    const instance = await WebAssembly.instantiate(module, { env, wasi_snapshot_preview1: wasi });
+    // Pointers arrive as signed 32-bit numbers: above 2 GB (a large guest
+    // memory) they would be negative. Pass every number on as unsigned.
+    const unsigned = (o) => {
+      const r = {};
+      for (const k of Object.keys(o)) {
+        const f = o[k];
+        r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x)));
+      }
+      return r;
+    };
+    const instance = await WebAssembly.instantiate(module, { env: unsigned(env), wasi_snapshot_preview1: unsigned(wasi) });
     ex = instance.exports;
     mem = ex.memory;
     table = ex.__indirect_function_table;

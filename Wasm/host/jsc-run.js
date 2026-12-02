@@ -198,13 +198,19 @@ const env = {
 };
 
 const module = new WebAssembly.Module(read(wasmPath, 'binary'));
-const instance = new WebAssembly.Instance(module, { env, wasi_snapshot_preview1: wasi });
+// Pointers above 2 GB arrive as negative numbers: pass them on as unsigned.
+const unsigned = (o) => {
+  const r = {};
+  for (const k of Object.keys(o)) { const f = o[k]; r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x))); }
+  return r;
+};
+const instance = new WebAssembly.Instance(module, { env: unsigned(env), wasi_snapshot_preview1: unsigned(wasi) });
 ex = instance.exports;
 mem = ex.memory;
 table = ex.__indirect_function_table;
 ex._initialize();
 function withBytes(bytes, fn) {
-  const p = ex.engine_alloc(bytes.length);
+  const p = ex.engine_alloc(bytes.length) >>> 0;
   u8().set(bytes, p);
   const r = fn(p, bytes.length);
   ex.engine_free(p);
