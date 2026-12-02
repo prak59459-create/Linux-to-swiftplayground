@@ -555,10 +555,18 @@ extension Hart {
     /// leave and let the interpreter do the access (fault, device memory,
     /// stores to pages with decoded or translated code).
     public func jitTLBFill(_ va: UInt64, write: Bool) -> UInt {
+        #if JITPROFILE
+        Hart.profile[write ? 501 : 500] &+= 1
+        #endif
         suppressFaults = true
         let pa = translate(va, write ? Hart.accStore : Hart.accLoad)
         suppressFaults = false
-        guard let p = pa, let hp = bus.hostPointer(p) else { return 0 }
+        guard let p = pa, let hp = bus.hostPointer(p) else {
+            #if JITPROFILE
+            Hart.profile[502] &+= 1
+            #endif
+            return 0
+        }
         let page = hp - Int(truncatingIfNeeded: p & 0xFFF)
         if write {
             guard bus.isWritableRAM(p) else { return 0 }
@@ -657,6 +665,11 @@ extension Hart {
         st.pointee.pc = pc
         #if JITPROFILE
         let before = (x[1], x[2], x[10], x[11], x[12], x[13], x[14], x[15])
+        Hart.profile[384 + Int(raw & 0x7F) % 112] &+= 1
+        if (raw & 0x7F) == 0x03, Hart.profile[511] < 12, let log = Hart.stepLog {
+            Hart.profile[511] &+= 1
+            log(String(format: "jitStep op pc=%llx raw=%08x", pc, raw))
+        }
         #endif
         _ = executeLegacy(1)
         // Writes to x0 land in x[0], which everything else reads as zero.

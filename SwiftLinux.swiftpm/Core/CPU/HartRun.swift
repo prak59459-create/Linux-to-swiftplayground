@@ -107,9 +107,10 @@ extension Hart {
                     let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
                     #if JITPROFILE
                     // Debugging: run a selected block alone and compare with the interpreter.
-                    let verify = jitVerifyBlocks.contains(pc)
-                    var saved = [UInt64](repeating: 0, count: 32)
+                    let verify = !jitVerifyBlocks.isEmpty && jitVerifyBlocks.contains(pc)
+                    var saved = [UInt64]()
                     if verify {
+                        saved = [UInt64](repeating: 0, count: 32)
                         clearJITCache()
                         ce.pointee.pc = pc
                         ce.pointee.fn = v & 0x7FFF_FFFF
@@ -1164,7 +1165,15 @@ extension Hart {
             innerLoops: jitInnerLoops & 1 != 0,
             reinline: jitInnerLoops & 2 != 0 && jitDebugSelect(pc),
             log: debugLog)
-        guard ppn >= 0, let r = BlockTranslator.translateBody(src) else {
+        #if JITPROFILE
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let translated = ppn >= 0 ? BlockTranslator.translateBody(src) : nil
+        Hart.profile[503] &+= UInt64((ProcessInfo.processInfo.systemUptime - t0) * 1e9)
+        Hart.profile[504] &+= 1
+        #else
+        let translated = ppn >= 0 ? BlockTranslator.translateBody(src) : nil
+        #endif
+        guard let r = translated else {
             jt[index] = Hart.jitNever
             return
         }

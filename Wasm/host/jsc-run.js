@@ -222,7 +222,12 @@ if (ex.engine_jit_stat) printErr(`[jit] ${(ex.engine_jit_stat(1) / 1e6).toFixed(
 if (ex.engine_exit_profile) ex.engine_exit_profile();
 if (ex.engine_profile) {
   const rows = [];
-  for (let i = 0; i < 512; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
+  for (let i = 0; i < 384; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
+  const steps = []; for (let i = 384; i < 496; i++) { const v = ex.engine_profile(i); if (v > 0) steps.push([i - 384, v]); }
+  steps.sort((a, b) => b[1] - a[1]);
+  printErr('[jitStep by opcode] ' + steps.slice(0, 12).map(([o, v]) => '0x' + o.toString(16) + ':' + (v / 1e3).toFixed(0) + 'K').join(' '));
+  printErr(`[translator] ${ex.engine_profile(504)} blocks, ${(ex.engine_profile(503) / 1e6).toFixed(0)} ms, ${(ex.engine_profile(503) / Math.max(1, ex.engine_profile(504)) / 1e3).toFixed(1)} us each`);
+  printErr(`[jit_tlb] read ${(ex.engine_profile(500) / 1e3).toFixed(0)}K write ${(ex.engine_profile(501) / 1e3).toFixed(0)}K failed ${(ex.engine_profile(502) / 1e3).toFixed(0)}K`);
   rows.sort((a, b) => b[1] - a[1]);
   printErr('[exits] ' + ['end','branch','jump','jalr','spec-miss','ret-miss','page','tlb','step','budget'].map((k,i)=>k+':'+(ex.engine_profile(3000+i)/1e6).toFixed(2)+'M').join(' '));
   printErr(`[pc] ${ex.engine_profile(2000).toString(16)}`);
