@@ -105,7 +105,53 @@ extension Hart {
                     ctx.pointee.cache = cache
                     ctx.pointee.stop = 0
                     let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
+                    #if JITPROFILE
+                    // Debugging: run a selected block alone and compare with the interpreter.
+                    let verify = jitVerifyBlocks.contains(pc)
+                    var saved = [UInt64](repeating: 0, count: 32)
+                    if verify {
+                        clearJITCache()
+                        ce.pointee.pc = pc
+                        ce.pointee.fn = v & 0x7FFF_FFFF
+                        ce.pointee.priv = priv
+                        for i in 0..<32 { saved[i] = x[i] }
+                    }
+                    #endif
                     let done = Int(fn(UnsafeMutableRawPointer(ctx)))
+                    #if JITPROFILE
+                    if done > Int(ctx.pointee.budget) + 1000 || done < 0, let log = Hart.stepLog, jitVerifyCount < 20 {
+                        jitVerifyCount += 1
+                        log(String(format: "BAD COUNT %d (budget %d) entry %llx exit pc %llx", done, Int(ctx.pointee.budget), pc, ctx.pointee.pc))
+                    }
+                    if verify { clearJITCache() }
+                    if verify && !jitResync && done > 0 {
+                        let jitX = (0..<32).map { x[$0] }
+                        let jitPC = ctx.pointee.pc
+                        for i in 0..<32 { x[i] = saved[i] }
+                        s.pointee.pc = pc
+                        let ran = executeLegacy(done)
+                        var diff = ""
+                        for i in 1..<32 where x[i] != jitX[i] { diff += String(format: " x%d jit=%llx interp=%llx", i, jitX[i], x[i]) }
+                        if s.pointee.pc != jitPC || ran != done { diff += String(format: " pc jit=%llx interp=%llx ran %d/%d", jitPC, s.pointee.pc, ran, done) }
+                        if !diff.isEmpty, let log = Hart.stepLog {
+                            var regs = ""
+                            for i in 1..<32 { regs += String(format: " x%d=%llx", i, saved[i]) }
+                            log(String(format: "VERIFY MISMATCH block %llx after %d:", pc, done) + diff + "\n  entry" + regs)
+                        }
+                        jitVerifyCount += 1
+                        if jitVerifyCount % 1000 == 1, let log = Hart.stepLog { log("verified \(jitVerifyCount)") }
+                        // Other blocks must not chain into it unchecked.
+                        clearJITCache()
+                        // Continue from the interpreter's state.
+                        pc = s.pointee.pc
+                        n &+= ran
+                        decBase = UInt64.max
+                        rTLB = s.pointee.rTLB!
+                        wTLB = s.pointee.wTLB!
+                        if s.pointee.breakBatch { break run }
+                        continue run
+                    }
+                    #endif
                     jitEntries &+= 1
                     jitInstructions &+= UInt64(done)
                     if jitResync {
@@ -1060,10 +1106,40 @@ extension Hart {
 
     /// Translate the code starting at `index` of the current decoded page and
     /// queue it for compilation.
+    /// Debugging aid: whether a block gets the optional translations
+    /// (jitDebug = [mask, match, privilege mask]).
+    func jitDebugSelect(_ pc: UInt64) -> Bool {
+        guard jitDebug.count == 3 else { return true }
+        if (jitDebug[2] >> Int(s.pointee.priv)) & 1 == 0 { return false }
+        let hit = Int(truncatingIfNeeded: (pc >> 1)) & jitDebug[0] == jitDebug[1]
+        #if JITPROFILE
+        if hit && jitDebug[0] != 0, let log = Hart.stepLog { log(String(format: "jitDebug block %llx priv %d", pc, Int(s.pointee.priv))) }
+        #endif
+        return hit
+    }
+
     func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int, _ pc: UInt64) {
         guard jitInstall != nil, let jt = s.pointee.decJit, let host = s.pointee.decHost else { return }
         let ppn = ramPageNumber(host)
         let hints = jalrHints
+        #if JITPROFILE
+        if jitDebug.count == 3 && jitDebug[0] != 0 && jitDebugSelect(pc), let log = Hart.stepLog {
+            var i = index, words = ""
+            for _ in 0..<12 where i < 2048 {
+                if page[i].op == .undecoded { decodeSlot(page + i, page) }
+                words += String(format: " %x", page[i].raw)
+                i += Int(page[i].len) / 2
+                if page[i - 1].len == 0 { break }
+            }
+            log("jitDebug words" + words)
+            jitVerifyBlocks.insert(pc)
+        }
+        #endif
+        #if JITPROFILE
+        let debugLog: ((String) -> Void)? = (jitDebug.count == 3 && jitDebug[0] != 0 && jitDebugSelect(pc)) ? Hart.stepLog : nil
+        #else
+        let debugLog: ((String) -> Void)? = nil
+        #endif
         let src = BlockTranslator.Source(
             slots: page,
             decode: { i in self.decodeSlot(page + i, page) },
@@ -1076,8 +1152,18 @@ extension Hart {
             },
             codeGen: bus.codeGen,
             helper: jitHelper,
-            sidePaths: jitSidePaths,
-            follow: jitFollow)
+            sidePaths: jitSidePaths && jitDebugSelect(pc),
+            follow: jitFollow,
+            fRegs: jitFloat ? UInt32(truncatingIfNeeded: UInt(bitPattern: f)) : 0,
+            mstatus: jitFloat ? UInt32(truncatingIfNeeded: UInt(bitPattern: UnsafeMutableRawPointer(s) +
+                MemoryLayout<HartState>.offset(of: \HartState.mstatus)!)) : 0,
+            fflags: jitFloat ? UInt32(truncatingIfNeeded: UInt(bitPattern: UnsafeMutableRawPointer(s) +
+                MemoryLayout<HartState>.offset(of: \HartState.fflags)!)) : 0,
+            frm: jitFloat ? UInt32(truncatingIfNeeded: UInt(bitPattern: UnsafeMutableRawPointer(s) +
+                MemoryLayout<HartState>.offset(of: \HartState.frm)!)) : 0,
+            innerLoops: jitInnerLoops & 1 != 0,
+            reinline: jitInnerLoops & 2 != 0 && jitDebugSelect(pc),
+            log: debugLog)
         guard ppn >= 0, let r = BlockTranslator.translateBody(src) else {
             jt[index] = Hart.jitNever
             return
@@ -1129,8 +1215,30 @@ extension Hart {
             #endif
         }
         let module = BlockTranslator.batchModule(pending.map { $0.body })
+        if let async = jitInstallAsync {
+            // Compiled in the background; installed by jitCompiled.
+            jitNextToken &+= 1
+            let token = jitNextToken
+            jitInFlight[token] = pending
+            if module.withUnsafeBytes({ async($0.baseAddress!, $0.count, pending.count, token) }) { return }
+            jitInFlight[token] = nil
+        }
         let base = module.withUnsafeBytes { install($0.baseAddress!, $0.count, pending.count) }
-        if base == 0 || base >= 0x8000_0000 - UInt32(pending.count) { give_up(); return }
+        installCompiled(pending, base: base)
+    }
+
+    /// A module compiled in the background is ready (base = function table
+    /// index of its first function, 0 = failed).
+    public func jitCompiled(token: UInt32, base: UInt32) {
+        guard let pending = jitInFlight.removeValue(forKey: token) else { return }
+        installCompiled(pending, base: base)
+    }
+
+    private func installCompiled(_ pending: [PendingBlock], base: UInt32) {
+        if base == 0 || base >= 0x8000_0000 - UInt32(pending.count) {
+            for p in pending { pendingSlot(p)?.pointee = Hart.jitNever }
+            return
+        }
         for (i, p) in pending.enumerated() {
             // The page may have been written meanwhile.
             guard let slot = pendingSlot(p) else { continue }

@@ -5,10 +5,10 @@ import process from 'node:process';
 const [wasmPath, binPath, doneHex] = process.argv.slice(2);
 let mem, table;
 const imports = { env: {
-  host_console: () => {}, host_log: () => {}, host_net_tx: () => {}, host_event: () => {},
+  host_console: () => {}, host_log: () => {}, host_net_tx: () => {}, host_event: () => {}, jit_install_async: () => 0,
   jit_install: (p, n, count) => {
     const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-    const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
+    const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
     const base = table.grow(count);
     for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
     return base;

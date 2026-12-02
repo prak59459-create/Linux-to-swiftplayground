@@ -442,7 +442,8 @@ extension Hart {
         var end = DInst()
         end.op = .pageEnd
         slots[Decoder.slotsPerPage] = end
-        clearJITCache()
+        // (The jump cache stays: translations belong to RAM pages, not to
+        // decoded pages, and are dropped separately when code changes.)
         e.pointee.key = key
         e.pointee.gen = gen
         e.pointee.ppn = Int32(ppn)
@@ -624,7 +625,7 @@ extension Hart {
     /// mstatus bits that select TLBs or enable interrupts: translated code
     /// stops when an instruction run by `jitStep` changes them.
     static let jitWatchedStatus: UInt64 = MStatus.SIE | MStatus.MIE | MStatus.SPP | MStatus.MPP |
-        MStatus.MPRV | MStatus.SUM | MStatus.MXR
+        MStatus.MPRV | MStatus.SUM | MStatus.MXR | MStatus.FS
 
     /// Translated code reached an instruction it leaves to the interpreter
     /// (CSR access, atomics, floating point...): run that one instruction.
@@ -675,6 +676,22 @@ extension Hart {
             st.pointee.mip == mip && jitCodeEpoch == epoch {
             return 0
         }
+        jitCtx.pointee.pc = st.pointee.pc
+        jitCtx.pointee.stop = 1
+        jitResync = true
+        return 1
+    }
+
+    /// Floating-point arithmetic, conversion or comparison reached by
+    /// translated code (see BlockTranslator.fpStep): run it directly.
+    /// Returns 0 to continue, 1 when the instruction trapped (jitCtx.pc is
+    /// then the next pc).
+    public func jitFP(_ pc: UInt64, _ inst: UInt32) -> Int32 {
+        let st = s
+        st.pointee.pc = pc
+        executeFP(inst, inst, 4)
+        x[0] = 0
+        if st.pointee.pc == pc &+ 4 && !st.pointee.breakBatch { return 0 }
         jitCtx.pointee.pc = st.pointee.pc
         jitCtx.pointee.stop = 1
         jitResync = true

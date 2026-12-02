@@ -23,6 +23,11 @@ func hostLog(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 @_extern(wasm, module: "env", name: "jit_install")
 func jitInstallImport(_ bytes: UnsafeRawPointer, _ length: Int32, _ count: Int32) -> UInt32
 
+/// Starts compiling a module in the background; the host calls
+/// engine_jit_done(token, base) when it is installed. Returns 1 if started.
+@_extern(wasm, module: "env", name: "jit_install_async")
+func jitInstallAsyncImport(_ bytes: UnsafeRawPointer, _ length: Int32, _ count: Int32, _ token: Int32) -> Int32
+
 /// An Ethernet frame sent by the guest (to the app's NAT).
 @_extern(wasm, module: "env", name: "host_net_tx")
 func hostNetTx(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
@@ -89,6 +94,10 @@ struct EngineConfig: Decodable {
     var jitHelper: Int?
     var jitSidePaths: Bool?
     var jitFollow: Bool?
+    var jitFloat: Bool?
+    var jitLoops: Int?
+    var jitDebug: [Int]?
+    var jitAsync: Bool?
 }
 
 // MARK: - Exports
@@ -154,6 +163,14 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
         if let hp = cfg.jitHelper { m.hart.jitHelper = hp }
         if let sp = cfg.jitSidePaths { m.hart.jitSidePaths = sp }
         if let f = cfg.jitFollow { m.hart.jitFollow = f }
+        if let f = cfg.jitFloat { m.hart.jitFloat = f }
+        if let f = cfg.jitLoops { m.hart.jitInnerLoops = f }
+        if let f = cfg.jitDebug { m.hart.jitDebug = f }
+        if cfg.jitAsync ?? false {
+            m.hart.jitInstallAsync = { p, n, c, token in
+                jitInstallAsyncImport(p, Int32(n), Int32(c), Int32(bitPattern: token)) != 0
+            }
+        }
         #if JITPROFILE
         Hart.stepLog = { s in log(s) }
         #endif
@@ -191,8 +208,20 @@ public func engineNetRx(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
 /// TLB miss in translated code: returns the host address, or 0 to leave.
 @_expose(wasm, "jit_tlb")
 public func jitTLB(_ va: UInt64, _ write: Int32) -> UInt32 {
+    #if JITEXITPROF
+    if write >= 16 {
+        exitProfile[va << 4 | UInt64(write - 16), default: 0] += 1
+        return 1
+    }
+    #endif
     guard let h = jitHart else { return 0 }
     return UInt32(truncatingIfNeeded: h.jitTLBFill(va, write: write != 0))
+}
+
+/// A module started with jit_install_async is installed (base 0 = failed).
+@_expose(wasm, "engine_jit_done")
+public func engineJitDone(_ token: Int32, _ base: Int32) {
+    jitHart?.jitCompiled(token: UInt32(bitPattern: token), base: UInt32(bitPattern: base))
 }
 
 /// Translated code runs an instruction it does not translate (see Hart.jitStep).
@@ -200,6 +229,12 @@ public func jitTLB(_ va: UInt64, _ write: Int32) -> UInt32 {
 public func jitStepExport(_ pc: UInt64, _ raw: Int32) -> Int32 {
     guard let h = jitHart else { return 1 }
     return h.jitStep(pc, UInt32(bitPattern: raw))
+}
+
+@_expose(wasm, "jit_fp")
+public func jitFPExport(_ pc: UInt64, _ raw: Int32) -> Int32 {
+    guard let h = jitHart else { return 1 }
+    return h.jitFP(pc, UInt32(bitPattern: raw))
 }
 
 /// Machine control: 1 reboot, 2 power off (hard), 3 boot the n-th UEFI boot
@@ -262,6 +297,23 @@ public func engineJitStat(_ i: Int32) -> Double {
 }
 
 #if JITPROFILE
+#if JITEXITPROF
+nonisolated(unsafe) var exitProfile = [UInt64: Int]()
+
+/// Log the most frequent exits of translated code (source pc, reason).
+@_expose(wasm, "engine_exit_profile")
+public func engineExitProfile() {
+    let kinds = ["end", "branch", "jump", "jalr", "spec-miss", "ret-miss", "page", "tlb", "step", "budget"]
+    let total = exitProfile.values.reduce(0, +)
+    var out = "[exit sites] total \(total)\n"
+    for (k, v) in exitProfile.sorted(by: { $0.value > $1.value }).prefix(60) {
+        let kind = Int(k & 15)
+        out += String(format: "  %16llx %-9@ %8d (%.1f%%)\n", k >> 4, kind < kinds.count ? kinds[kind] : "?", v, 100.0 * Double(v) / Double(max(1, total)))
+    }
+    log(out)
+}
+#endif
+
 @_expose(wasm, "engine_profile")
 public func engineProfile(_ i: Int32) -> Double {
     if i == 2000 { return Double(machine?.hart.s.pointee.pc ?? 0) }
@@ -292,7 +344,11 @@ public func engineLoopbench(_ path: UnsafePointer<UInt8>, _ pathLen: Int32, _ do
     if jit != 0 {
         h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
         jitHart = h
-        if jit == 2 { h.jitFollow = false }
+        if jit & 3 == 2 { h.jitFollow = false }
+        // Test options: 4 side paths, 8 no inner loops, 16 no calls translated again.
+        if jit & 4 != 0 { h.jitSidePaths = true }
+        if jit & 8 != 0 { h.jitInnerLoops &= ~1 }
+        if jit & 16 != 0 { h.jitInnerLoops &= ~2 }
     }
     h.reset(pc: 0x8000_0000)
     var n: UInt64 = 0

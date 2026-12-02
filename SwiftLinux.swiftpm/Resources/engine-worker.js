@@ -416,10 +416,33 @@ const env = {
     netOut.push(b64encode(new Uint8Array(mem.buffer, p, n)));
     if (netOut.length >= 64) flushOutput();
   },
+  jit_install_async(p, n, count, token) {
+    // Compile in the background; the emulator keeps interpreting meanwhile.
+    const bytes = new Uint8Array(mem.buffer, p, n).slice();
+    WebAssembly.compile(bytes).then((m) => {
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+      if (tableFree < count) {
+        const grow = Math.max(1024, count);
+        tableNext = table.grow(grow);
+        tableFree = grow;
+      }
+      const base = tableNext;
+      for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+      tableNext += count;
+      tableFree -= count;
+      jitBlocks += count;
+      jitBytes += n;
+      ex.engine_jit_done(token, base);
+    }, (e) => {
+      log('jit: ' + e);
+      ex.engine_jit_done(token, 0);
+    });
+    return 1;
+  },
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);
@@ -561,7 +584,7 @@ async function start(config) {
     mem = ex.memory;
     table = ex.__indirect_function_table;
     ex._initialize();
-    const json = new TextEncoder().encode(JSON.stringify(config));
+    const json = new TextEncoder().encode(JSON.stringify(Object.assign({ jitAsync: true }, config)));
     let rc = -1;
     withBytes(json, (p, n) => { rc = ex.engine_init(p, n); });
     if (rc !== 0) { stopped('engine_init failed (' + rc + ')'); return; }

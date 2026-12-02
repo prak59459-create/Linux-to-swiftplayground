@@ -26,12 +26,20 @@ const encode = (s) => {
   return b;
 };
 
+let markInst = 0, markJit = 0, markTime = 0;
 function consoleOut(bytes) {
   line += dec.decode(bytes);
   let i;
   while ((i = line.indexOf('\n')) >= 0) {
-    print(line.slice(0, i).replace(/\r$/, ''));
+    const text = line.slice(0, i).replace(/\r$/, '');
+    print(text);
     line = line.slice(i + 1);
+    if (/BENCH-START|^  [a-z0-9]+ +[0-9.]+ s/.test(text) && typeof ex !== 'undefined' && ex.engine_instructions) {
+      // Instructions since the previous mark: per-run MIPS and the share run as translated code.
+      const n = ex.engine_instructions(), j = ex.engine_jit_stat(1), t = now();
+      if (markTime) printErr(`[run] ${((n - markInst) / 1e6).toFixed(1)} M instructions, ${((j - markJit) / Math.max(1, n - markInst) * 100).toFixed(1)}% translated, ${((n - markInst) / (t - markTime) / 1e6).toFixed(0)} MIPS`);
+      markInst = n; markJit = j; markTime = t;
+    }
   }
 }
 
@@ -152,10 +160,22 @@ const env = {
   host_log(p, n) { printErr('[engine] ' + str(p, n)); },
   host_event() {},
   host_net_tx() {},
+  jit_install_async(p, n, count, token) {
+    const bytes = new Uint8Array(mem.buffer, p, n).slice();
+    WebAssembly.compile(bytes).then((m) => {
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+      if (tableFree < count) { const grow = Math.max(1024, count); tableNext = table.grow(grow); tableFree = grow; }
+      const base = tableNext;
+      for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+      tableNext += count; tableFree -= count; jitCount += count; jitBytes += n;
+      ex.engine_jit_done(token, base);
+    }, (e) => { printErr('[jit] ' + e); ex.engine_jit_done(token, 0); });
+    return 1;
+  },
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);
@@ -193,17 +213,13 @@ if (withBytes(encode(configJSON), (p, n) => ex.engine_init(p, n)) !== 0) throw n
 let input = inputArg ? encode(inputArg.replace(/\\n/g, '\r')) : null;
 const t0 = now();
 let lastReport = t0;
-for (;;) {
-  const r = ex.engine_run(2000000);
-  const t = now();
-  if (input && t - t0 > 2) { withBytes(input, (p, n) => ex.engine_input(p, n)); input = null; }
-  if (t - lastReport > 1) { lastReport = t; printErr('[mips] ' + ex.engine_mips().toFixed(1)); }
-  if (r < 0 || t - t0 > limit) break;
-}
+const asyncMode = JSON.parse(configJSON).jitAsync === true;
+function finish() {
 if (line) print(line);
 const secs = now() - t0;
 const n = ex.engine_instructions();
 if (ex.engine_jit_stat) printErr(`[jit] ${(ex.engine_jit_stat(1) / 1e6).toFixed(1)} M instructions in translated code (${(100 * ex.engine_jit_stat(1) / ex.engine_instructions()).toFixed(1)}%), ${(ex.engine_jit_stat(0) / 1e6).toFixed(2)} M entries, ${(ex.engine_jit_stat(1) / Math.max(1, ex.engine_jit_stat(0))).toFixed(1)} per entry`);
+if (ex.engine_exit_profile) ex.engine_exit_profile();
 if (ex.engine_profile) {
   const rows = [];
   for (let i = 0; i < 512; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
@@ -215,3 +231,16 @@ if (ex.engine_profile) {
   printErr('[interpreted ops] ' + rows.slice(0, 25).map(([i, v]) => (i >= 256 ? 'legacy/0x' + (i - 256).toString(16) : 'op' + i) + ':' + (v / 1e6).toFixed(1) + 'M').join(' '));
 }
 printErr(`[jsc] ${secs.toFixed(1)}s, ${(n / 1e6).toFixed(1)} M instructions, ${(n / secs / 1e6).toFixed(1)} MIPS avg, ${jitCount} blocks compiled (${(jitBytes / 1024).toFixed(0)} KB)`);
+}
+function slice() {
+  const ts = now();
+  for (;;) {
+    const r = ex.engine_run(2000000);
+    const t = now();
+    if (input && t - t0 > 2) { withBytes(input, (p, n) => ex.engine_input(p, n)); input = null; }
+    if (t - lastReport > 1) { lastReport = t; printErr('[mips] ' + ex.engine_mips().toFixed(1)); }
+    if (r < 0 || t - t0 > limit) { finish(); return; }
+    if (asyncMode && t - ts > 0.01) { setTimeout(slice, 0); return; }
+  }
+}
+slice();
