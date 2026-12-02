@@ -55,6 +55,14 @@ public final class TerminalEmulator {
     public private(set) var cursorVisible = true
     public private(set) var appCursorKeys = false
     public private(set) var bracketedPaste = false
+
+    /// Mouse reporting requested by the application (xterm modes 9, 1000, 1002, 1003).
+    public enum MouseMode: Int {
+        case none = 0, x10 = 9, normal = 1000, buttonEvent = 1002, anyEvent = 1003
+    }
+    public private(set) var mouseMode: MouseMode = .none
+    /// SGR extended mouse coordinates (mode 1006).
+    public private(set) var sgrMouse = false
     private var wrapPending = false
     private var autoWrap = true
     private var originMode = false
@@ -381,6 +389,13 @@ public final class TerminalEmulator {
             case 1049:
                 if on { saveCursor(); switchScreen(true, clear: true) } else { switchScreen(false, clear: false); restoreCursor() }
             case 2004: bracketedPaste = on
+            case 9, 1000, 1002, 1003:
+                if on {
+                    mouseMode = MouseMode(rawValue: m) ?? .none
+                } else if mouseMode.rawValue == m {
+                    mouseMode = .none
+                }
+            case 1006: sgrMouse = on
             default: break
             }
         }
@@ -676,6 +691,8 @@ public final class TerminalEmulator {
         cursorX = 0; cursorY = 0
         wrapPending = false
         bracketedPaste = false
+        mouseMode = .none
+        sgrMouse = false
         resetTabs()
     }
 
@@ -694,6 +711,41 @@ public final class TerminalEmulator {
         }
         while let last = lines.last, last.isEmpty { lines.removeLast() }
         return lines.joined(separator: "\n")
+    }
+
+    /// Mouse buttons for `mouseEvent`.
+    public enum MouseButton: Int {
+        case left = 0, middle = 1, right = 2, wheelUp = 64, wheelDown = 65
+    }
+
+    /// Encode a mouse press or release at a cell (0-based) for the application,
+    /// or nil when the application did not ask for mouse reports.
+    public func mouseEvent(_ button: MouseButton, col: Int, row: Int, press: Bool) -> [UInt8]? {
+        if mouseMode == .none { return nil }
+        let isWheel = button == .wheelUp || button == .wheelDown
+        if !press && (mouseMode == .x10 || isWheel) { return nil }
+        let x = max(0, min(cols - 1, col)) + 1
+        let y = max(0, min(rows - 1, row)) + 1
+        if sgrMouse {
+            let final = press ? "M" : "m"
+            return Array("\u{1B}[<\(button.rawValue);\(x);\(y)\(final)".utf8)
+        }
+        let code: Int = press ? button.rawValue : 3
+        var out: [UInt8] = [0x1B, 0x5B, 0x4D]
+        out.append(UInt8(32 + code))
+        out.append(UInt8(min(255, 32 + x)))
+        out.append(UInt8(min(255, 32 + y)))
+        return out
+    }
+
+    /// The cells of a visible row (`back` > 0 looks into the scrollback).
+    public func visibleRow(_ y: Int, back: Int) -> [TermCell]? {
+        let src = y - back
+        if src < 0 {
+            let i = scrollback.count + src
+            return i >= 0 ? scrollback[i] : nil
+        }
+        return src < screen.count ? screen[src] : nil
     }
 
     /// Encode a key for the guest given the current modes.

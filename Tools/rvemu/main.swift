@@ -18,6 +18,12 @@ if args.first == "apptest" {
     let store = VMStore(documents: docs)
     var created: UUID? = nil
     VMStore.resourceOverride = args[2]
+    if ProcessInfo.processInfo.environment["RVJIT"] == "1" {
+        // Run the machine on the WebAssembly engine in Chromium (as the app
+        // does in a WKWebView). Needs Resources/engine.svmz and Playwright.
+        VMStore.resourceDirectory = "SwiftLinux.swiftpm/Resources"
+        VMSession.remoteEngineFactory = { BrowserEngine() }
+    }
     store.createBundledAlpine(name: "Test Alpine") { id in created = id }
     let t0 = Date()
     while created == nil && Date().timeIntervalSince(t0) < 120 {
@@ -30,24 +36,221 @@ if args.first == "apptest" {
     let session = store.session(for: id)
     let deadline = Date().addingTimeInterval(Double(args.count > 3 ? args[3] : "240")!)
     var typed = false
+    var bootChosen = false
+    var step = 0
+    func fail(_ why: String) -> Never {
+        print(session.terminal.text())
+        print("apptest: FAIL (\(why))")
+        exit(1)
+    }
+    /// Find a word on screen and tap it like a finger would.
+    func tap(_ word: String) -> Bool {
+        let t = session.terminal
+        for (y, row) in t.screen.enumerated() {
+            let line = TerminalTap.text(row[0..<row.count])
+            guard let r = line.range(of: " " + word, options: .backwards) else { continue }
+            let col = line.distance(from: line.startIndex, to: r.lowerBound) + 1
+            session.terminalTapped(col: col, row: y, back: 0)
+            return true
+        }
+        return false
+    }
     while Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let text = session.terminal.text()
+        if !bootChosen && session.firmwareMenuActive && !session.bootOptions.isEmpty {
+            bootChosen = true
+            print("boot menu:", session.bootOptions, "selected", session.bootSelection)
+            session.chooseBootOption(session.bootSelection)
+        }
         if !typed && text.contains("root@swiftlinux") {
             typed = true
             session.type("echo APP-OK $((6*7)); uname -m\n")
         }
-        if typed && text.contains("APP-OK 42") {
+        if typed && step == 0 && text.contains("APP-OK 42") {
             print(text.split(separator: "\n").suffix(4).joined(separator: "\n"))
+            if !bootChosen { fail("boot menu was not offered") }
+            step = 1
+            session.run("cd / && ls -la")
+        } else if step == 1 && text.contains(" etc") && text.hasSuffix("/#") {
+            if !tap("etc") { fail("etc not on screen") }
+            guard let w = session.tappedWord, w.text == "etc", w.kind == .directory else {
+                fail("tapped word: \(String(describing: session.tappedWord))")
+            }
+            print("tapped:", w.text, w.kind, w.actions.map { $0.title })
+            session.perform(w.actions[0])
+            step = 2
+        } else if step == 2 && text.contains("root@swiftlinux:/etc#") {
+            if session.tappedWord != nil { fail("action card still shown") }
+            session.run("htop")
+            step = 3
+        } else if step == 3 && session.fullScreenApp && session.terminal.mouseMode != .none {
+            print("htop: full screen, mouse mode", session.terminal.mouseMode, "sgr", session.terminal.sgrMouse)
+            session.terminalTapped(col: 5, row: 5, back: 0)
+            if session.tappedWord != nil { fail("word action inside a full-screen program") }
+            session.padKey(.char("q"), display: false)
+            step = 4
+        } else if step == 4 && !session.fullScreenApp && session.terminal.mouseMode == .none {
             print("apptest: PASS (state \(session.state), \(String(format: "%.0f", session.mips)) MIPS)")
             session.powerOff()
             RunLoop.main.run(until: Date().addingTimeInterval(1))
             exit(0)
         }
     }
+    print("stopped at step", step)
     print(session.terminal.text())
     print("apptest: FAIL")
     exit(1)
+}
+if args.first == "loopbench" {
+    // Interpreter micro benchmark: run a bare-metal binary in M-mode until it
+    // reaches the `done` address, several times, and report the best speed.
+    let bin = [UInt8](try Data(contentsOf: URL(fileURLWithPath: args[1])))
+    let doneAddr = UInt64(args[2], radix: 16)!
+    var best = Double.infinity
+    var count: UInt64 = 0
+    for _ in 0..<5 {
+        let bus = Bus()
+        let ram = MemoryRegion(base: 0x8000_0000, size: 64 << 20)
+        bus.addRAM(ram)
+        bus.writeData(0x8000_0000, bin)
+        let h = Hart(bus: bus)
+        h.reset(pc: 0x8000_0000)
+        var n: UInt64 = 0
+        let t0 = Date()
+        while h.s.pointee.pc != doneAddr && n < 2_000_000_000 {
+            n &+= UInt64(h.execute(1 << 16))
+        }
+        let el = Date().timeIntervalSince(t0)
+        best = min(best, el)
+        count = n
+    }
+    print(String(format: "loopbench: %.1f M instructions, best %.3f s, %.1f MIPS, %.2f ns/inst", Double(count) / 1e6, best, Double(count) / best / 1e6, best * 1e9 / Double(count)))
+    exit(0)
+}
+if args.first == "engineserver" {
+    // Test stand-in for the app's side of the WebAssembly engine: serves the
+    // engine page, engine.wasm and the fs/ requests (EngineFileServer) over HTTP.
+    //   rvemu engineserver <port> <resources dir> <engine.wasm> <allowed folder>...
+    let resources = URL(fileURLWithPath: args[2])
+    let wasmPath = args[3]
+    let files = EngineFileServer(roots: Array(args.dropFirst(4)))
+    let filesLock = NSLock()
+    guard let server = HTTPServer(port: UInt16(args[1])!, handler: { path, query, body in
+        if path.hasPrefix("/fs/") {
+            filesLock.lock()
+            defer { filesLock.unlock() }
+            let r = files.handle(op: String(path.dropFirst(4)), query: EngineFileServer.parseQuery(query), body: body)
+            return (r.status, r.contentType, r.data)
+        }
+        if path == "/engine.wasm" {
+            return (200, "application/wasm", (try? Data(contentsOf: URL(fileURLWithPath: wasmPath))) ?? Data())
+        }
+        let name = String(path.dropFirst())
+        if !name.contains("/"), let d = try? Data(contentsOf: resources.appendingPathComponent(name)) {
+            return (200, name.hasSuffix(".html") ? "text/html; charset=utf-8" : "application/javascript", d)
+        }
+        return (404, "text/plain", Data())
+    }) else { print("cannot listen"); exit(1) }
+    server.start()
+    print("engineserver listening on \(server.port)")
+    while true { sleep(1000) }
+}
+if args.first == "natbridge" {
+    // The app's network for an emulator in another process (tests of the
+    // WebAssembly engine): Ethernet frames on stdin/stdout, each prefixed with
+    // its length (u32 little endian). Arguments: host:guest port forwards.
+    let forwards: [(host: UInt16, guest: UInt16)] = args.dropFirst().compactMap { a in
+        let p = a.split(separator: ":")
+        guard p.count == 2, let h = UInt16(p[0]), let g = UInt16(p[1]) else { return nil }
+        return (h, g)
+    }
+    let host = NATHost(portForwards: forwards)
+    let outLock = NSLock()
+    host.onFrames = { frames in
+        outLock.lock()
+        var buf = [UInt8]()
+        for f in frames {
+            let n = UInt32(f.count)
+            buf += [UInt8(n & 0xFF), UInt8((n >> 8) & 0xFF), UInt8((n >> 16) & 0xFF), UInt8(n >> 24)]
+            buf += f
+        }
+        var off = 0
+        while off < buf.count {
+            let w = buf.withUnsafeBytes { write(1, $0.baseAddress! + off, buf.count - off) }
+            if w <= 0 { exit(0) }
+            off += w
+        }
+        outLock.unlock()
+    }
+    host.onLog = { fputs($0 + "\n", stderr) }
+    host.start()
+    var pending = [UInt8]()
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let r = chunk.withUnsafeMutableBytes { read(0, $0.baseAddress!, 65536) }
+        if r <= 0 { break }
+        pending += chunk[0..<r]
+        var frames = [[UInt8]]()
+        while pending.count >= 4 {
+            let n = Int(pending[0]) | Int(pending[1]) << 8 | Int(pending[2]) << 16 | Int(pending[3]) << 24
+            if pending.count < 4 + n { break }
+            frames.append(Array(pending[4..<(4 + n)]))
+            pending.removeFirst(4 + n)
+        }
+        host.send(frames)
+    }
+    host.stop()
+    exit(0)
+}
+if args.first == "taptest" {
+    // Unit checks for tapping on terminal text and mouse reports.
+    var failures = 0
+    func check(_ ok: Bool, _ what: String) {
+        print(ok ? "ok  " : "FAIL", what)
+        if !ok { failures += 1 }
+    }
+    let t = TerminalEmulator(cols: 80, rows: 10)
+    t.feed(Array("total 8\r\n".utf8))
+    t.feed(Array("drwxr-xr-x    2 root     root          4096 Nov 30 16:45 \u{1B}[1;34mbin\u{1B}[0m\r\n".utf8))
+    t.feed(Array("lrwxrwxrwx    1 root     root            12 Nov 30 16:45 \u{1B}[1;36msh\u{1B}[0m -> /bin/busybox\r\n".utf8))
+    t.feed(Array("-rwxr-xr-x    1 root     root           120 Nov 30 16:45 \u{1B}[1;32mrun.sh\u{1B}[0m\r\n".utf8))
+    t.feed(Array("-rw-r--r--    1 root     root           120 Nov 30 16:45 notes.txt\r\n".utf8))
+    t.feed(Array("\u{1B}[1;32mroot@swiftlinux\u{1B}[0m:\u{1B}[1;34m~\u{1B}[0m# see https://alpinelinux.org/. \u{1B}[1;34mdocs\u{1B}[0m  tool*  'my file'\r\n".utf8))
+    func wordAt(_ row: Int, _ needle: String) -> TappedWord? {
+        let line = TerminalTap.text(t.screen[row][0..<t.cols])
+        guard let r = line.range(of: needle) else { return nil }
+        return TerminalTap.word(in: t.screen[row], col: line.distance(from: line.startIndex, to: r.lowerBound))
+    }
+    check(wordAt(1, "bin")?.kind == .directory && wordAt(1, "bin")?.text == "bin", "ls -l directory")
+    check(wordAt(1, "root") == nil, "ls -l owner column is ignored")
+    check(wordAt(2, "sh ")?.kind == .link, "ls -l symlink")
+    check(wordAt(2, "/bin/busybox")?.text == "/bin/busybox", "symlink target")
+    check(wordAt(3, "run.sh")?.kind == .executable, "ls -l executable")
+    check(wordAt(4, "notes.txt")?.kind == .other, "ls -l plain file")
+    check(wordAt(5, "root@") == nil, "prompt is ignored")
+    let url = wordAt(5, "https")
+    check(url?.kind == .url && url?.text == "https://alpinelinux.org/", "web address: \(url?.text ?? "nil")")
+    check(url?.actions.first?.hostURL != nil, "web address opens on the iPad")
+    check(wordAt(5, "docs")?.kind == .directory, "coloured directory name")
+    let tool = wordAt(5, "tool")
+    check(tool?.kind == .executable && tool?.text == "tool", "ls -F executable marker")
+    check(wordAt(5, "file'")?.text == "file", "quotes are stripped")
+    check(TerminalTap.word(in: t.screen[0], col: 60) == nil, "blank space")
+    check(TappedWord(text: "my dir", kind: .directory).actions[0].command == "cd 'my dir' && ls -la", "shell quoting")
+    // Mouse reports
+    check(t.mouseEvent(.left, col: 1, row: 1, press: true) == nil, "no mouse report unless requested")
+    t.feed(Array("\u{1B}[?1000h".utf8))
+    check(t.mouseEvent(.left, col: 0, row: 0, press: true) == [0x1B, 0x5B, 0x4D, 32, 33, 33], "X10 encoding press")
+    check(t.mouseEvent(.left, col: 4, row: 2, press: false) == [0x1B, 0x5B, 0x4D, 35, 37, 35], "X10 encoding release")
+    t.feed(Array("\u{1B}[?1006h".utf8))
+    check(t.mouseEvent(.left, col: 9, row: 4, press: true).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<0;10;5M", "SGR press")
+    check(t.mouseEvent(.left, col: 9, row: 4, press: false).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<0;10;5m", "SGR release")
+    check(t.mouseEvent(.wheelUp, col: 0, row: 0, press: true).map { String(decoding: $0, as: UTF8.self) } == "\u{1B}[<64;1;1M", "SGR wheel")
+    t.feed(Array("\u{1B}[?1000l\u{1B}[?1006l".utf8))
+    check(t.mouseMode == .none && !t.sgrMouse, "mouse reports switched off")
+    print(failures == 0 ? "taptest: PASS" : "taptest: FAIL (\(failures))")
+    exit(failures == 0 ? 0 : 1)
 }
 if args.first == "termtest" {
     let t = TerminalEmulator(cols: 20, rows: 5)
@@ -77,6 +280,7 @@ while i < args.count {
     case "-initrd": initrd = next()
     case "-append": cmdline = next()
     case "-m": config.memoryMB = Int(next())!
+    case "-smp": config.cpus = Int(next())!
     case "-drive": config.disks.append(DiskConfig(path: next()))
     case "-cdrom": config.disks.append(DiskConfig(path: next(), readOnly: true, isCDROM: true))
     case "-nonet": config.network = false
@@ -144,6 +348,21 @@ if ProcessInfo.processInfo.environment["RVPROF"] != nil {
     }.start()
 }
 machine.start()
+if ProcessInfo.processInfo.environment["RVMIPS"] != nil {
+    // Print the emulator speed once per second (for benchmarking).
+    Thread {
+        var last = machine.instructionsExecuted
+        var lastT = Date()
+        while true {
+            Thread.sleep(forTimeInterval: 1)
+            let n = machine.instructionsExecuted
+            let t = Date()
+            fputs(String(format: "[mips] %.1f\n", Double(n &- last) / t.timeIntervalSince(lastT) / 1e6), stderr)
+            last = n
+            lastT = t
+        }
+    }.start()
+}
 // stdin passthrough
 let stdinThread = Thread {
     var buf = [UInt8](repeating: 0, count: 256)

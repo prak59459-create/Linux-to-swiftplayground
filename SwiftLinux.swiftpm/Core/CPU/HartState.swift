@@ -88,7 +88,8 @@ public struct HartState {
     public var mideleg: UInt64 = 0
     public var mie: UInt64 = 0
     public var mip: UInt64 = 0        // software-writable pending bits
-    public var hwip: UInt64 = 0       // pending bits driven by devices (ORed into mip)
+    public var hwip: UInt64 = 0       // timer pending bits (written by this hart's thread)
+    public var hwipExt: UInt64 = 0    // external interrupt bits (written by devices under the I/O lock)
     public var mtvec: UInt64 = 0
     public var mscratch: UInt64 = 0
     public var mepc: UInt64 = 0
@@ -120,6 +121,21 @@ public struct HartState {
 
     // LR/SC reservation (physical address), UInt64.max = none
     public var reservation: UInt64 = UInt64.max
+    /// Value loaded by LR (several harts: SC succeeds if memory still holds it).
+    public var resValue: UInt64 = 0
+
+    // Cross-hart communication (accessed atomically)
+    /// Software interrupts raised by other harts, folded into mip by this hart.
+    public var ipiPending: UInt64 = 0
+    /// Requests from other harts (Hart.reqFlushTLB, Hart.reqFenceI).
+    public var asyncReq: UInt64 = 0
+    /// Request tickets issued / completed.
+    public var reqSeq: UInt64 = 0
+    public var doneSeq: UInt64 = 0
+    /// SBI hart state (HartRunState).
+    public var hsmState: UInt64 = 0
+    public var startAddr: UInt64 = 0
+    public var startOpaque: UInt64 = 0
 
     // Execution control
     public var wfi: Bool = false
@@ -129,6 +145,14 @@ public struct HartState {
     /// Virtual address of the cached fetch page (UInt64.max = none).
     public var fetchBase: UInt64 = UInt64.max
     public var fetchHost: UnsafeMutableRawPointer? = nil
+
+    // Current page of the decoded-instruction cache
+    /// Virtual address of the current decoded page (UInt64.max = none).
+    public var decBase: UInt64 = UInt64.max
+    public var decPage: UnsafeMutablePointer<DInst>? = nil
+    public var decHost: UnsafeMutableRawPointer? = nil
+    /// JIT state of the current decoded page (WebAssembly builds).
+    public var decJit: UnsafeMutablePointer<UInt32>? = nil
 
     // Active TLB sets for the current translation context
     public var rTLB: UnsafeMutablePointer<TLBEntry>? = nil

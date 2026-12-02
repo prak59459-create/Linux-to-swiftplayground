@@ -99,12 +99,18 @@ final class VMStore: ObservableObject {
 
     // MARK: - Resources
 
-    /// Test hook: explicit path of the bundled image.
+    /// Test hooks: explicit path of the bundled image, and a folder with the
+    /// other resources.
     static var resourceOverride: String? = nil
+    static var resourceDirectory: String? = nil
 
     /// Locate a bundled resource (works for SwiftPM resource bundles and the main bundle).
     static func bundledResource(_ name: String, _ ext: String) -> URL? {
-        if let o = resourceOverride { return URL(fileURLWithPath: o) }
+        if name == "alpine", let o = resourceOverride { return URL(fileURLWithPath: o) }
+        if let dir = resourceDirectory {
+            let u = URL(fileURLWithPath: dir).appendingPathComponent(name + "." + ext)
+            return FileManager.default.fileExists(atPath: u.path) ? u : nil
+        }
         var bundles = [Bundle.main] + Bundle.allBundles + Bundle.allFrameworks
         if let resURL = Bundle.main.resourceURL,
            let items = try? FileManager.default.contentsOfDirectory(at: resURL, includingPropertiesForKeys: nil) {
@@ -142,7 +148,8 @@ final class VMStore: ObservableObject {
 
     /// Create a VM from the bundled Alpine Linux image.
     func createBundledAlpine(name: String = "Alpine Linux", memoryMB: Int = 512, display: Bool = false,
-                             diskGB: Int = 4, completion: @escaping (UUID?) -> Void = { _ in }) {
+                             diskGB: Int = 4, cpus: Int = VMConfig.defaultCPUs,
+                             completion: @escaping (UUID?) -> Void = { _ in }) {
         guard let src = VMStore.bundledResource("alpine", "svmz") else {
             errorMessage = "同梱のAlpineイメージが見つかりません (Resources/alpine.svmz)"
             completion(nil)
@@ -150,6 +157,7 @@ final class VMStore: ObservableObject {
         }
         var vm = VMConfig(name: name)
         vm.memoryMB = memoryMB
+        vm.cpus = cpus
         vm.display = display
         vm.icon = "mountain.2"
         vm.disks = [VMDiskConfig(fileName: "alpine.img")]
@@ -176,9 +184,10 @@ final class VMStore: ObservableObject {
     }
 
     /// Create an empty VM with a blank disk (optionally with an installer to download).
-    func createEmptyVM(name: String, memoryMB: Int, diskGB: Int, display: Bool) -> VMConfig {
+    func createEmptyVM(name: String, memoryMB: Int, diskGB: Int, display: Bool, cpus: Int = VMConfig.defaultCPUs) -> VMConfig {
         var vm = VMConfig(name: name)
         vm.memoryMB = memoryMB
+        vm.cpus = cpus
         vm.display = display
         if diskGB > 0 {
             let file = "disk0.img"

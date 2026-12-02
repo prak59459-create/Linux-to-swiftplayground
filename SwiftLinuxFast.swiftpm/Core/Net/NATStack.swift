@@ -5,8 +5,9 @@
 // special privileges are required (works inside an iOS app sandbox).
 
 import Foundation
+#if !os(WASI)
 
-public final class NATStack {
+public final class NATStack: NetworkBackend {
     public static let guestIP: UInt32 = 0x0A00_020F      // 10.0.2.15
     public static let gatewayIP: UInt32 = 0x0A00_0202    // 10.0.2.2
     public static let dnsIP: UInt32 = 0x0A00_0203        // 10.0.2.3
@@ -641,6 +642,23 @@ public final class NATStack {
     // MARK: - Polling
 
     /// Service sockets. When `waiter` is given, sleep up to `timeoutMs` waiting for activity.
+    /// Host sockets the stack is waiting on (for an external poll; call with
+    /// the device lock held, then call `poll(timeoutMs: 0, waiter: nil)`).
+    public func waitDescriptors() -> [pollfd] {
+        var fds = [pollfd]()
+        for c in tcp.values where c.fd >= 0 {
+            var ev: Int16 = 0
+            if c.state == .connecting || !c.toHost.isEmpty { ev |= Int16(POLLOUT) }
+            if c.state == .established && !c.hostEOF && Int(c.sndNxt &- c.sndUna) < Int(c.guestWindow) { ev |= Int16(POLLIN) }
+            if ev == 0 { continue }
+            fds.append(pollfd(fd: c.fd, events: ev, revents: 0))
+        }
+        for f in udp.values { fds.append(pollfd(fd: f.fd, events: Int16(POLLIN), revents: 0)) }
+        for l in listeners { fds.append(pollfd(fd: l.fd, events: Int16(POLLIN), revents: 0)) }
+        if icmpFD >= 0 { fds.append(pollfd(fd: icmpFD, events: Int16(POLLIN), revents: 0)) }
+        return fds
+    }
+
     public func poll(timeoutMs: Int32, waiter: EventWaiter?) {
         var fds = [pollfd]()
         var owners = [AnyObject?]()
@@ -720,3 +738,5 @@ public final class NATStack {
         }
     }
 }
+
+#endif // !os(WASI)

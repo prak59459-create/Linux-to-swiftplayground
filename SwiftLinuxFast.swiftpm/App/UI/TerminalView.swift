@@ -7,16 +7,22 @@ import UIKit
 struct TerminalContainer: UIViewRepresentable {
     let session: VMSession
     var fontSize: CGFloat
+    /// The terminal is the visible screen (takes keyboard input).
+    var active: Bool = true
 
     func makeUIView(context: Context) -> TerminalUIView {
         let v = TerminalUIView(session: session)
         v.fontSize = fontSize
+        v.isActive = active
         return v
     }
 
     func updateUIView(_ uiView: TerminalUIView, context: Context) {
         if uiView.fontSize != fontSize {
             uiView.fontSize = fontSize
+        }
+        if uiView.isActive != active {
+            uiView.isActive = active
         }
     }
 }
@@ -83,6 +89,41 @@ final class TerminalUIView: UIView, UIKeyInput {
     private let defaultFG = UIColor(white: 0.88, alpha: 1)
     private let defaultBG = UIColor.black
     private var observer: NSObjectProtocol?
+    /// An empty input view: the view keeps hardware keyboard focus without
+    /// covering the screen with the software keyboard.
+    private let hiddenKeyboard = UIView(frame: .zero)
+
+    private var wantsSoftKeyboard = false
+
+    /// Show the software keyboard (toggled from the key bar). Losing the
+    /// focus, e.g. when the keyboard is dismissed, hides it again.
+    var softKeyboard: Bool {
+        get { return wantsSoftKeyboard }
+        set {
+            if newValue != wantsSoftKeyboard {
+                wantsSoftKeyboard = newValue
+                reloadInputViews()
+            }
+        }
+    }
+
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { wantsSoftKeyboard = false }
+        return resigned
+    }
+
+    /// The terminal is the visible screen.
+    var isActive = true {
+        didSet {
+            if isActive && window != nil && !isFirstResponder { becomeFirstResponder() }
+        }
+    }
+
+    override var inputView: UIView? {
+        return softKeyboard ? nil : hiddenKeyboard
+    }
 
     // UITextInputTraits
     var autocorrectionType: UITextAutocorrectionType = .no
@@ -107,14 +148,16 @@ final class TerminalUIView: UIView, UIKeyInput {
             return UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
         }
         updateFont()
-        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
         addGestureRecognizer(tap)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
         addGestureRecognizer(pan)
         observer = NotificationCenter.default.addObserver(forName: .swiftLinuxToggleKeyboard, object: nil, queue: .main) { [weak self] note in
-            guard let self = self, let id = note.object as? UUID, id == self.session.id, self.window != nil, !self.isHidden else { return }
-            if self.alpha < 0.01 { return }
-            if self.isFirstResponder { self.resignFirstResponder() } else { self.becomeFirstResponder() }
+            guard let self = self, let id = note.object as? UUID, id == self.session.id, self.window != nil, self.isActive else { return }
+            self.softKeyboard.toggle()
+            if !self.isFirstResponder { self.becomeFirstResponder() }
         }
         session.onTerminalUpdate = { [weak self] in
             self?.scrollBack = 0
@@ -147,6 +190,12 @@ final class TerminalUIView: UIView, UIKeyInput {
                 link.preferredFramesPerSecond = 30
                 link.add(to: .main, forMode: .common)
                 displayLink = link
+            }
+            if isActive {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.isActive, self.window != nil else { return }
+                    self.becomeFirstResponder()
+                }
             }
         } else {
             displayLink?.invalidate()
@@ -278,11 +327,26 @@ final class TerminalUIView: UIView, UIKeyInput {
 
     // MARK: - Gestures
 
-    @objc private func tapped() {
-        if !isFirstResponder { becomeFirstResponder() }
-        if scrollBack != 0 { scrollBack = 0; setNeedsDisplay() }
+    /// Cell under a point of the view.
+    private func cell(at p: CGPoint) -> (Int, Int) {
+        let t = session.terminal
+        let col = max(0, min(t.cols - 1, Int(p.x / cellW)))
+        let row = max(0, min(t.rows - 1, Int(p.y / cellH)))
+        return (col, row)
     }
 
+    /// Tap: a click for programs that use the mouse, otherwise actions for the tapped word.
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        if !isFirstResponder { becomeFirstResponder() }
+        let (col, row) = cell(at: g.location(in: self))
+        session.terminalTapped(col: col, row: row, back: scrollBack)
+        if session.tappedWord == nil && scrollBack != 0 {
+            scrollBack = 0
+            setNeedsDisplay()
+        }
+    }
+
+    /// Swipe: scroll the history, or scroll inside full-screen programs.
     @objc private func panned(_ g: UIPanGestureRecognizer) {
         let dy = g.translation(in: self).y
         g.setTranslation(.zero, in: self)
@@ -290,9 +354,14 @@ final class TerminalUIView: UIView, UIKeyInput {
         let lines = Int(panAccumulator / cellH)
         if lines != 0 {
             panAccumulator -= CGFloat(lines) * cellH
-            let maxBack = session.terminal.scrollback.count
-            scrollBack = max(0, min(maxBack, scrollBack + lines))
-            setNeedsDisplay()
+            let (col, row) = cell(at: g.location(in: self))
+            if scrollBack == 0 && session.terminalScrolled(lines: lines, col: col, row: row) {
+                // The program scrolls itself.
+            } else {
+                let maxBack = session.terminal.scrollback.count
+                scrollBack = max(0, min(maxBack, scrollBack + lines))
+                setNeedsDisplay()
+            }
         }
         if g.state == .ended || g.state == .cancelled { panAccumulator = 0 }
     }

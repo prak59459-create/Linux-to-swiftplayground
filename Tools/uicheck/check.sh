@@ -7,7 +7,7 @@ REPO=$(cd "$HERE/../.." && pwd)
 WORK=${WORK:-/tmp/swiftlinux-uicheck}
 rm -rf "$WORK/Sources/AppModule"
 mkdir -p "$WORK/Sources"
-for m in Combine UniformTypeIdentifiers UIKit SwiftUI; do
+for m in Combine UniformTypeIdentifiers UIKit SwiftUI WebKit; do
   rm -rf "$WORK/Sources/$m"; cp -r "$HERE/$m" "$WORK/Sources/$m"
 done
 mkdir -p "$WORK/Sources/AppModule"
@@ -25,7 +25,8 @@ let package = Package(
         .target(name: "UniformTypeIdentifiers"),
         .target(name: "UIKit"),
         .target(name: "SwiftUI", dependencies: ["UIKit", "Combine", "UniformTypeIdentifiers"]),
-        .executableTarget(name: "AppModule", dependencies: ["SwiftUI", "UIKit", "Combine", "UniformTypeIdentifiers"]),
+        .target(name: "WebKit", dependencies: ["UIKit"]),
+        .executableTarget(name: "AppModule", dependencies: ["SwiftUI", "UIKit", "Combine", "UniformTypeIdentifiers", "WebKit"]),
     ]
 )
 PKG

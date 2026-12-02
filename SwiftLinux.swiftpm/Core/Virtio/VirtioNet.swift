@@ -3,15 +3,23 @@
 
 import Foundation
 
+/// Where the virtual network card sends and receives Ethernet frames.
+public protocol NetworkBackend: AnyObject {
+    /// Frames for the guest.
+    var deliver: (([UInt8]) -> Void)? { get set }
+    /// A frame sent by the guest.
+    func receiveFromGuest(_ frame: [UInt8])
+}
+
 public final class VirtioNet: VirtioBackend {
     public let deviceID: UInt32 = 1
     public weak var transport: VirtioMMIO?
-    let nat: NATStack
+    let nat: NetworkBackend
     public let mac: [UInt8] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
     private var rxPending: [[UInt8]] = []
     static let headerSize = 12
 
-    public init(nat: NATStack) {
+    public init(nat: NetworkBackend) {
         self.nat = nat
         nat.deliver = { [unowned self] frame in self.deliver(frame) }
     }

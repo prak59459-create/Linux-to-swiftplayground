@@ -10,7 +10,10 @@ import Foundation
 
 public final class UEFIFirmware: FirmwareHost {
     public internal(set) weak var machine: Machine?
-    var hart: Hart { return machine!.hart }
+    /// The hart that called into the firmware (runtime services may be called
+    /// from any hart once the kernel runs).
+    var currentHart: Hart?
+    var hart: Hart { return currentHart ?? machine!.hart }
     var bus: Bus { return machine!.bus }
     public let memmap = EFIMemoryMap()
 
@@ -102,6 +105,9 @@ public final class UEFIFirmware: FirmwareHost {
     var initrdData: [UInt8]? = nil
 
     public var onLog: ((String) -> Void)?
+    /// Boot menu state for the host UI: (option titles, selected index, waiting for a choice).
+    /// Called on the emulator thread.
+    public var onBootStatus: (([String], Int, Bool) -> Void)?
 
     public init(nvramPath: String?) {
         variables = EFIVariableStore(path: nvramPath)
@@ -198,6 +204,8 @@ public final class UEFIFirmware: FirmwareHost {
     }
 
     public func gate(_ h: Hart, _ pa: UInt64) {
+        currentHart = h
+        defer { currentHart = nil }
         let idx = Int((pa - MemMap.gateBase) / 4)
         if idx < gateHandlers.count {
             gateHandlers[idx](h)
@@ -899,6 +907,7 @@ public final class UEFIFirmware: FirmwareHost {
         guard let len = size(h.x[12]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
             if let s = bus.hostPointer(phys(src), length: UInt64(len)), let d = bus.hostPointer(phys(dst), length: UInt64(len)) {
+                bus.noteWrite(phys(dst), len)
                 memmove(d, s, len)
             } else {
                 writeBytes(dst, readBytes(src, len))
@@ -911,7 +920,10 @@ public final class UEFIFirmware: FirmwareHost {
         let buf = h.x[10], v = UInt8(truncatingIfNeeded: h.x[12])
         guard let len = size(h.x[11]) else { h.s.pointee.pc = h.x[1]; return }
         if len > 0 {
-            if let d = bus.hostPointer(phys(buf), length: UInt64(len)) { memset(d, Int32(v), len) }
+            if let d = bus.hostPointer(phys(buf), length: UInt64(len)) {
+                bus.noteWrite(phys(buf), len)
+                memset(d, Int32(v), len)
+            }
             else { writeBytes(buf, [UInt8](repeating: v, count: len)) }
         }
         h.s.pointee.pc = h.x[1]

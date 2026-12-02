@@ -3,6 +3,7 @@
 // Guest: mount -t 9p -o trans=virtio,version=9p2000.L hostshare /mnt/host
 
 import Foundation
+#if !os(WASI)
 
 public final class Virtio9P: VirtioBackend {
     public let deviceID: UInt32 = 9
@@ -444,3 +445,5 @@ public final class Virtio9P: VirtioBackend {
         return w.b
     }
 }
+
+#endif // !os(WASI)

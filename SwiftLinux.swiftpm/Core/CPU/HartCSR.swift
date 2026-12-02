@@ -68,7 +68,7 @@ extension Hart {
 
     /// Effective pending interrupts (software + hardware).
     @inline(__always) public var pendingBits: UInt64 {
-        return (s.pointee.mip | s.pointee.hwip) & s.pointee.mie
+        return (s.pointee.mip | s.pointee.hwip | s.pointee.hwipExt) & s.pointee.mie
     }
 
     /// Take a pending interrupt if one is enabled. Returns true if a trap was taken.
@@ -271,7 +271,7 @@ extension Hart {
         case 0x141: return st.sepc
         case 0x142: return st.scause
         case 0x143: return st.stval
-        case 0x144: return (st.mip | st.hwip) & st.mideleg
+        case 0x144: return (st.mip | st.hwip | st.hwipExt) & st.mideleg
         case 0x14D:
             if st.priv == Priv.S && ((st.menvcfg >> 63) == 0 || (st.mcounteren & 2) == 0) { return nil }
             return st.stimecmp
@@ -300,7 +300,7 @@ extension Hart {
         case 0x341: return st.mepc
         case 0x342: return st.mcause
         case 0x343: return st.mtval
-        case 0x344: return st.mip | st.hwip
+        case 0x344: return st.mip | st.hwip | st.hwipExt
         case 0x747: return st.mseccfg
         case 0x3A0...0x3AF:
             if csr & 1 != 0 { return nil }

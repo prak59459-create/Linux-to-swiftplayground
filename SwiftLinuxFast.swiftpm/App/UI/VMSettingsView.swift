@@ -99,12 +99,32 @@ struct VMSettingsView: View {
                     Text(mb >= 1024 ? String(format: "%.1f GB", Double(mb) / 1024) : "\(mb) MB").tag(mb)
                 }
             }
+            Picker("エンジン", selection: engineBinding) {
+                ForEach(VMEngineKind.allCases) { k in
+                    Text(k.label).tag(k)
+                }
+            }
+            if vm.usesJIT(available: VMSession.remoteEngineFactory != nil) {
+                Text("JIT: 命令をWebKitでネイティブコードに変換して実行します（最速）。CPUは1コアになり、iPadとのファイル共有は使えません。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                Stepper("CPU: \(vm.cpuCount) コア", value: cpuBinding, in: 1...VMConfig.maxCPUs)
+            }
             if store.session(for: vmID).isRunning {
                 Text("変更は次回の起動から有効になります。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
         }
+    }
+
+    private var engineBinding: Binding<VMEngineKind> {
+        return Binding(get: { vm.engineKind }, set: { vm.engine = $0 })
+    }
+
+    private var cpuBinding: Binding<Int> {
+        return Binding(get: { vm.cpuCount }, set: { vm.cpus = $0 })
     }
 
     private var bootSection: some View {
@@ -308,6 +328,8 @@ struct VMSettingsView: View {
         var cfg = latest
         cfg.name = vm.name.isEmpty ? "VM" : vm.name
         cfg.memoryMB = vm.memoryMB
+        cfg.cpus = vm.cpus
+        cfg.engine = vm.engine
         cfg.boot = vm.boot
         cfg.cmdline = vm.cmdline
         cfg.network = vm.network

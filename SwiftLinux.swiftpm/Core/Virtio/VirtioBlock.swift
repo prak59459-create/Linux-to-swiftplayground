@@ -173,6 +173,7 @@ public final class VirtioBlock: VirtioBackend {
                 if idx == chain.writable.count - 1 { len -= 1 }
                 if len <= 0 { continue }
                 if let p = bus.hostPointer(seg.addr, length: UInt64(len)) {
+                    bus.noteWrite(seg.addr, len)
                     if !storage.read(off, p, len) { status = 1 }
                 } else {
                     var tmp = [UInt8](repeating: 0, count: len)

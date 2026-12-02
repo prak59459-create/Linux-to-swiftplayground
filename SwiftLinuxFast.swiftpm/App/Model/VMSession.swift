@@ -24,9 +24,25 @@ final class VMSession: ObservableObject {
     @Published var ctrlLatched = false
     /// Next typed character is sent with Alt/Meta (ESC prefix).
     @Published var altLatched = false
+    /// UEFI boot options while the firmware waits for a choice (tap to boot).
+    @Published private(set) var bootOptions: [String] = []
+    @Published private(set) var bootSelection = 0
+    @Published private(set) var firmwareMenuActive = false
+    /// A word tapped in the terminal (drives the action menu).
+    @Published var tappedWord: TappedWord? = nil
+    /// A full-screen program (editor, pager...) is using the terminal.
+    @Published private(set) var fullScreenApp = false
 
     let terminal = TerminalEmulator(cols: 80, rows: 25)
     private(set) var machine: Machine?
+    /// The JIT engine running this machine (instead of `machine`).
+    private(set) var remote: RemoteEngine?
+    /// Creates JIT engines (set by the app when WebKit is available).
+    static var remoteEngineFactory: (() -> RemoteEngine)? = nil
+    /// Whether the machine runs on the JIT engine.
+    @Published private(set) var usingJIT = false
+    /// Screen contents received from the JIT engine.
+    private var remoteFramebuffer: UnsafeMutableRawPointer?
     private(set) var displayWidth = 0
     private(set) var displayHeight = 0
     private var scopedFolder: URL?
@@ -38,7 +54,7 @@ final class VMSession: ObservableObject {
     init(id: UUID) {
         self.id = id
         terminal.onResponse = { [weak self] bytes in
-            self?.machine?.sendConsoleInput(bytes)
+            self?.send(bytes)
         }
     }
 
@@ -47,9 +63,14 @@ final class VMSession: ObservableObject {
     // MARK: - Lifecycle
 
     func start(config: VMConfig, folder: URL, defaultShare: URL) throws {
-        guard machine == nil else { return }
+        guard machine == nil, remote == nil else { return }
+        if config.usesJIT(available: VMSession.remoteEngineFactory != nil), let make = VMSession.remoteEngineFactory {
+            try startRemote(make(), config: config, folder: folder)
+            return
+        }
         var mc = MachineConfig()
         mc.memoryMB = config.memoryMB
+        mc.cpus = config.cpuCount
         mc.disks = config.disks.map {
             DiskConfig(path: folder.appendingPathComponent($0.fileName).path, readOnly: $0.readOnly, isCDROM: $0.isCDROM)
         }
@@ -100,12 +121,23 @@ final class VMSession: ObservableObject {
         }
         let m = try Machine(config: mc)
         if config.boot == .uefi {
-            m.firmware = UEFIFirmware(nvramPath: nvram)
+            let fw = UEFIFirmware(nvramPath: nvram)
+            fw.onBootStatus = { [weak self] titles, selection, active in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.bootOptions = titles
+                    self.bootSelection = selection
+                    self.firmwareMenuActive = active
+                }
+            }
+            m.firmware = fw
         }
         m.onConsoleOutput = { [weak self] bytes in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.terminal.feed(bytes)
+                let alt = self.terminal.usingAltScreen
+                if alt != self.fullScreenApp { self.fullScreenApp = alt }
                 self.onTerminalUpdate?()
             }
         }
@@ -141,7 +173,17 @@ final class VMSession: ObservableObject {
     private func cleanup() {
         statsTimer?.invalidate()
         statsTimer = nil
+        firmwareMenuActive = false
+        bootOptions = []
+        tappedWord = nil
+        fullScreenApp = false
         machine = nil
+        remote = nil
+        usingJIT = false
+        if let fb = remoteFramebuffer {
+            fb.deallocate()
+            remoteFramebuffer = nil
+        }
         state = .stopped
         mips = 0
         if let u = scopedFolder {
@@ -155,26 +197,261 @@ final class VMSession: ObservableObject {
 
     /// Hard power off.
     func powerOff() {
+        if let r = remote { r.stop(); return }
         guard let m = machine else { return }
         m.stop()
     }
 
-    /// Ask the guest to shut down (ACPI-less: we send the command through the console).
+    /// Reset the machine.
     func reboot() {
+        if let r = remote { r.control(RemoteEngineCommand.reboot, 0); return }
         machine?.reboot()
     }
 
     func pause() {
+        if let r = remote { r.pause(); return }
         machine?.pause()
     }
 
     func resume() {
+        if let r = remote { r.resume(); return }
         machine?.resume()
+    }
+
+    // MARK: - JIT engine
+
+    private func startRemote(_ r: RemoteEngine, config: VMConfig, folder: URL) throws {
+        func path(_ name: String) -> String { return folder.appendingPathComponent(name).path }
+        var rc = RemoteEngineConfig(memoryMB: config.memoryMB, boot: "uefi",
+                                    drives: config.disks.map {
+                                        RemoteEngineConfig.Drive(path: path($0.fileName), readOnly: $0.readOnly || $0.isCDROM, cdrom: $0.isCDROM)
+                                    },
+                                    nvram: path("nvram.bin"), net: config.network)
+        switch config.boot {
+        case .uefi:
+            break
+        case .linux:
+            guard let k = config.kernelFile else { throw SessionError.message("カーネルファイルが設定されていません") }
+            rc.boot = "linux"
+            rc.kernel = path(k)
+            rc.initrd = config.initrdFile.map(path)
+            rc.cmdline = config.cmdline
+        case .firmware:
+            guard let fw = config.firmwareFile else { throw SessionError.message("ファームウェアファイルが設定されていません") }
+            rc.boot = "firmware"
+            rc.firmware = path(fw)
+            rc.kernel = config.kernelFile.map(path)
+            rc.initrd = config.initrdFile.map(path)
+            rc.cmdline = config.cmdline
+        }
+        if config.display {
+            rc.display = [config.displayWidth, config.displayHeight]
+            displayWidth = config.displayWidth
+            displayHeight = config.displayHeight
+            let bytes = config.displayWidth * config.displayHeight * 4
+            let fb = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 16)
+            memset(fb, 0, bytes)
+            remoteFramebuffer = fb
+        } else {
+            displayWidth = 0
+            displayHeight = 0
+        }
+        r.onConsole = { [weak self] bytes in
+            guard let self = self else { return }
+            self.terminal.feed(bytes)
+            let alt = self.terminal.usingAltScreen
+            if alt != self.fullScreenApp { self.fullScreenApp = alt }
+            self.onTerminalUpdate?()
+        }
+        r.onLog = { [weak self] s in self?.lastMessage = s }
+        r.onStats = { [weak self] mips in self?.mips = mips }
+        r.onBootStatus = { [weak self] titles, selection, active in
+            guard let self = self else { return }
+            self.bootOptions = titles
+            self.bootSelection = selection
+            self.firmwareMenuActive = active
+        }
+        r.onFramebuffer = { [weak self] y, rows, pixels in
+            guard let self = self, let fb = self.remoteFramebuffer else { return }
+            let rowBytes = self.displayWidth * 4
+            let start = y * rowBytes
+            let count = min(pixels.count, rows * rowBytes, self.displayHeight * rowBytes - start)
+            if y < 0 || count <= 0 { return }
+            pixels.withUnsafeBytes { src in
+                if let base = src.baseAddress { memcpy(fb + start, base, count) }
+            }
+        }
+        r.onState = { [weak self] st in
+            guard let self = self else { return }
+            switch st {
+            case .starting, .running: if self.remote != nil { self.state = .running }
+            case .paused: self.state = .paused
+            case .poweredOff:
+                self.terminal.feed(Array("\r\n\u{1B}[1;33m[SwiftLinux] 電源がオフになりました\u{1B}[0m\r\n".utf8))
+                self.onTerminalUpdate?()
+                self.cleanup()
+            }
+        }
+        remote = r
+        usingJIT = true
+        state = .running
+        terminal.feed(Array("\u{1B}[0m\u{1B}[2J\u{1B}[H\u{1B}[1;36m[SwiftLinux] \(config.name) を起動しています（JITエンジン）…\u{1B}[0m\r\n".utf8))
+        onTerminalUpdate?()
+        let forwards: [(host: UInt16, guest: UInt16)] = config.portForwards.compactMap { pf in
+            guard pf.hostPort > 0 && pf.hostPort < 65536 && pf.guestPort > 0 && pf.guestPort < 65536 else { return nil }
+            return (UInt16(pf.hostPort), UInt16(pf.guestPort))
+        }
+        r.start(rc, folder: folder, portForwards: forwards)
+    }
+
+    // MARK: - Tap-only helpers
+
+    /// Run a shell command (or just type it when `enter` is false).
+    func run(_ command: String, enter: Bool = true) {
+        ctrlLatched = false
+        altLatched = false
+        var bytes = Array(command.utf8)
+        if enter { bytes.append(0x0D) }
+        send(bytes)
+    }
+
+    /// Boot the n-th UEFI boot option (from the on-screen boot menu).
+    func chooseBootOption(_ index: Int) {
+        if let r = remote {
+            firmwareMenuActive = false
+            r.control(RemoteEngineCommand.bootOption, index)
+            return
+        }
+        guard let m = machine else { return }
+        firmwareMenuActive = false
+        m.post { [weak m] in
+            (m?.firmware as? UEFIFirmware)?.bootManager?.hostChoice = index
+        }
+    }
+
+    /// Stop the boot countdown and show the firmware's own menu.
+    func openFirmwareMenu() {
+        if let r = remote { r.control(RemoteEngineCommand.firmwareMenu, 0); return }
+        guard let m = machine else { return }
+        m.post { [weak m] in
+            (m?.firmware as? UEFIFirmware)?.bootManager?.hostOpenMenu = true
+        }
+    }
+
+    /// Keys of the on-screen control pad.
+    enum PadKey: Equatable {
+        case up, down, left, right, enter, escape, tab, space, backspace
+        case pageUp, pageDown, home, end, ctrlC, ctrlD
+        case char(Character)
+    }
+
+    /// Press a control-pad key on the terminal, or on the graphical display
+    /// when `display` is true and the guest has a keyboard driver.
+    func padKey(_ k: PadKey, display: Bool) {
+        if display && displayKeyboardReady {
+            switch k {
+            case .up: tapDisplayKey(103)
+            case .down: tapDisplayKey(108)
+            case .left: tapDisplayKey(105)
+            case .right: tapDisplayKey(106)
+            case .enter: tapDisplayKey(28)
+            case .escape: tapDisplayKey(1)
+            case .tab: tapDisplayKey(15)
+            case .space: tapDisplayKey(57)
+            case .backspace: tapDisplayKey(14)
+            case .pageUp: tapDisplayKey(104)
+            case .pageDown: tapDisplayKey(109)
+            case .home: tapDisplayKey(102)
+            case .end: tapDisplayKey(107)
+            case .ctrlC: tapDisplayKey(46, ctrl: true)
+            case .ctrlD: tapDisplayKey(32, ctrl: true)
+            case .char(let c): displayType(String(c))
+            }
+            return
+        }
+        switch k {
+        case .up: sendSpecial(.up)
+        case .down: sendSpecial(.down)
+        case .left: sendSpecial(.left)
+        case .right: sendSpecial(.right)
+        case .enter: send([0x0D])
+        case .escape: sendSpecial(.escape)
+        case .tab: sendSpecial(.tab)
+        case .space: type(" ")
+        case .backspace: send([0x7F])
+        case .pageUp: sendSpecial(.pageUp)
+        case .pageDown: sendSpecial(.pageDown)
+        case .home: sendSpecial(.home)
+        case .end: sendSpecial(.end)
+        case .ctrlC: send([0x03])
+        case .ctrlD: send([0x04])
+        case .char(let c): type(String(c))
+        }
+    }
+
+    private func tapDisplayKey(_ code: UInt16, ctrl: Bool = false) {
+        if ctrl { displayKey(KeyCodes.leftCtrl, down: true) }
+        displayKey(code, down: true)
+        displayKey(code, down: false)
+        if ctrl { displayKey(KeyCodes.leftCtrl, down: false) }
+    }
+
+    /// A tap on the terminal at a cell; `back` is how many lines the view is
+    /// scrolled into the history. Full-screen programs that asked for the mouse
+    /// get a click; otherwise the tapped word is offered with actions.
+    func terminalTapped(col: Int, row: Int, back: Int) {
+        guard isRunning, !firmwareMenuActive else { return }
+        let t = terminal
+        if back == 0, let press = t.mouseEvent(.left, col: col, row: row, press: true) {
+            var bytes = press
+            if let release = t.mouseEvent(.left, col: col, row: row, press: false) { bytes += release }
+            send(bytes)
+            return
+        }
+        if back == 0 && t.usingAltScreen { return }
+        guard let cells = t.visibleRow(row, back: back) else { return }
+        tappedWord = TerminalTap.word(in: cells, col: col)
+    }
+
+    /// A vertical swipe over the terminal (`lines` > 0: finger moved down).
+    /// Full-screen programs get mouse wheel events or arrow keys; returns false
+    /// when the view should scroll its own history instead.
+    func terminalScrolled(lines: Int, col: Int, row: Int) -> Bool {
+        let t = terminal
+        if lines == 0 { return t.usingAltScreen || t.mouseMode != .none }
+        let count = min(abs(lines), 10)
+        if t.mouseMode != .none {
+            let button: TerminalEmulator.MouseButton = lines > 0 ? .wheelUp : .wheelDown
+            var bytes = [UInt8]()
+            for _ in 0..<count {
+                if let e = t.mouseEvent(button, col: col, row: row, press: true) { bytes += e }
+            }
+            if !bytes.isEmpty { send(bytes) }
+            return true
+        }
+        if t.usingAltScreen {
+            for _ in 0..<count { sendSpecial(lines > 0 ? .up : .down) }
+            return true
+        }
+        return false
+    }
+
+    /// Tell the shell the current terminal size.
+    func fitTerminal() {
+        run("stty cols \(terminal.cols) rows \(terminal.rows)")
+    }
+
+    /// Run one of the suggested actions for a tapped word.
+    func perform(_ action: TappedWord.Action) {
+        tappedWord = nil
+        if action.hostURL != nil { return }
+        run(action.command, enter: action.run)
     }
 
     // MARK: - Console input
 
     func send(_ bytes: [UInt8]) {
+        if let r = remote { r.sendInput(bytes); return }
         machine?.sendConsoleInput(bytes)
     }
 
@@ -254,11 +531,15 @@ final class VMSession: ObservableObject {
     // MARK: - Graphical display input
 
     var framebuffer: UnsafeMutableRawPointer? {
-        return machine?.vram?.host
+        return machine?.vram?.host ?? remoteFramebuffer
     }
 
     /// A key press/release on the graphical display (Linux input key code).
     func displayKey(_ code: UInt16, down: Bool) {
+        if let r = remote {
+            if r.keyboardReady { r.control(down ? RemoteEngineCommand.keyDown : RemoteEngineCommand.keyUp, Int(code)) }
+            return
+        }
         guard let m = machine else { return }
         m.post { [weak m] in
             guard let m = m else { return }
@@ -270,12 +551,13 @@ final class VMSession: ObservableObject {
 
     /// Whether the guest has a keyboard driver bound (otherwise we fall back to the console).
     var displayKeyboardReady: Bool {
+        if let r = remote { return r.keyboardReady }
         return machine?.keyboard?.isReady ?? false
     }
 
     /// Type text on the graphical display.
     func displayType(_ text: String) {
-        guard machine != nil else { return }
+        guard machine != nil || remote != nil else { return }
         if !displayKeyboardReady {
             type(text)
             return
@@ -303,6 +585,10 @@ final class VMSession: ObservableObject {
 
     /// Absolute pointer position (0...1) and left button state.
     func pointer(x: Double, y: Double, pressed: Bool?) {
+        if let r = remote {
+            if r.tabletReady { r.pointer(x: x, y: y, button: pressed == nil ? nil : VirtioInput.BTN_LEFT, down: pressed ?? false) }
+            return
+        }
         guard let m = machine else { return }
         m.post { [weak m] in
             guard let t = m?.tablet, t.isReady else { return }
@@ -312,6 +598,13 @@ final class VMSession: ObservableObject {
     }
 
     func rightClick(x: Double, y: Double) {
+        if let r = remote {
+            if r.tabletReady {
+                r.pointer(x: x, y: y, button: VirtioInput.BTN_RIGHT, down: true)
+                r.pointer(x: x, y: y, button: VirtioInput.BTN_RIGHT, down: false)
+            }
+            return
+        }
         guard let m = machine else { return }
         m.post { [weak m] in
             guard let t = m?.tablet, t.isReady else { return }
@@ -322,6 +615,10 @@ final class VMSession: ObservableObject {
     }
 
     func scroll(_ delta: Int32) {
+        if let r = remote {
+            if r.tabletReady { r.control(RemoteEngineCommand.wheel, Int(delta)) }
+            return
+        }
         guard let m = machine else { return }
         m.post { [weak m] in
             guard let t = m?.tablet, t.isReady else { return }

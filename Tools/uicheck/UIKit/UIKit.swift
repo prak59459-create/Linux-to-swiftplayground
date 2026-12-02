@@ -113,7 +113,25 @@ public protocol UIKeyInput: UITextInputTraits {
     func deleteBackward()
 }
 
+open class UIBarButtonItemGroup: NSObject {}
+open class UITextInputAssistantItem: NSObject {
+    open var leadingBarButtonGroups: [UIBarButtonItemGroup] = []
+    open var trailingBarButtonGroups: [UIBarButtonItemGroup] = []
+}
+open class UIScene: NSObject {}
+open class UIWindowScene: UIScene {
+    open var windows: [UIWindow] { return [] }
+}
+open class UIApplication: NSObject {
+    public static let shared = UIApplication()
+    open var connectedScenes: Set<UIScene> { return [] }
+    public struct OpenExternalURLOptionsKey: Hashable { public init(_ s: String) {} }
+    open func open(_ url: URL, options: [OpenExternalURLOptionsKey: Any] = [:], completionHandler: ((Bool) -> Void)? = nil) {}
+}
 open class UIResponder: NSObject {
+    open var inputView: UIView? { return nil }
+    open var inputAssistantItem: UITextInputAssistantItem { return UITextInputAssistantItem() }
+    open func reloadInputViews() {}
     open var canBecomeFirstResponder: Bool { return false }
     open var isFirstResponder: Bool { return false }
     @discardableResult open func becomeFirstResponder() -> Bool { return true }
@@ -126,7 +144,9 @@ open class UIResponder: NSObject {
     open func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
     open func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
-open class UIWindow: UIView {}
+open class UIWindow: UIView {
+    open var isKeyWindow: Bool { return false }
+}
 open class UIView: UIResponder {
     public enum ContentMode: Int { case scaleToFill, redraw }
     public init(frame: CGRect) {}
@@ -139,6 +159,9 @@ open class UIView: UIResponder {
     open var alpha: CGFloat = 1
     open var contentMode = ContentMode.scaleToFill
     open var isMultipleTouchEnabled = false
+    open var isUserInteractionEnabled = true
+    open func addSubview(_ v: UIView) {}
+    open func removeFromSuperview() {}
     open var layer = CALayer()
     open var window: UIWindow? { return nil }
     open func addGestureRecognizer(_ g: UIGestureRecognizer) {}

@@ -22,6 +22,32 @@ final class FramebufferUIView: UIView, UIKeyInput {
     private var pressed: [Int: UInt16] = [:]
     private var observer: NSObjectProtocol?
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private let hiddenKeyboard = UIView(frame: .zero)
+
+    private var wantsSoftKeyboard = false
+
+    /// Show the software keyboard (toggled from the display bar). Losing the
+    /// focus, e.g. when the keyboard is dismissed, hides it again.
+    var softKeyboard: Bool {
+        get { return wantsSoftKeyboard }
+        set {
+            if newValue != wantsSoftKeyboard {
+                wantsSoftKeyboard = newValue
+                reloadInputViews()
+            }
+        }
+    }
+
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { wantsSoftKeyboard = false }
+        return resigned
+    }
+
+    override var inputView: UIView? {
+        return softKeyboard ? nil : hiddenKeyboard
+    }
 
     // UITextInputTraits
     var autocorrectionType: UITextAutocorrectionType = .no
@@ -42,6 +68,8 @@ final class FramebufferUIView: UIView, UIKeyInput {
         imageLayer.magnificationFilter = .linear
         imageLayer.minificationFilter = .linear
         layer.addSublayer(imageLayer)
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
 
         let twoFinger = UITapGestureRecognizer(target: self, action: #selector(twoFingerTap(_:)))
         twoFinger.numberOfTouchesRequired = 2
@@ -57,7 +85,8 @@ final class FramebufferUIView: UIView, UIKeyInput {
 
         observer = NotificationCenter.default.addObserver(forName: .swiftLinuxToggleDisplayKeyboard, object: nil, queue: .main) { [weak self] note in
             guard let self = self, let id = note.object as? UUID, id == self.session.id, self.window != nil else { return }
-            if self.isFirstResponder { self.resignFirstResponder() } else { self.becomeFirstResponder() }
+            self.softKeyboard.toggle()
+            if !self.isFirstResponder { self.becomeFirstResponder() }
         }
     }
 
