@@ -504,6 +504,7 @@ extension Hart {
 
     /// Forget all decoded instructions (multi-hart FENCE.I, reset).
     public func flushDecodedCode() {
+        jitCodeEpoch &+= 1
         var i = 0
         while i < Hart.decodedPageCount {
             let e = decoded + i
@@ -538,6 +539,7 @@ extension Hart {
         }
         if !hit { return false }
         // Instructions are being overwritten: treat the page as data from now on.
+        jitCodeEpoch &+= 1
         e.pointee.key = UInt.max
         bus.codeFlags[ppn] &= ~codeBit
         s.pointee.decBase = UInt64.max
@@ -546,6 +548,32 @@ extension Hart {
     }
 
     // MARK: - JIT tables (WebAssembly builds)
+
+    /// TLB miss in translated code: translate `va` and fill the TLB entry.
+    /// Returns the host address of `va`, or 0 when the translated code must
+    /// leave and let the interpreter do the access (fault, device memory,
+    /// stores to pages with decoded or translated code).
+    public func jitTLBFill(_ va: UInt64, write: Bool) -> UInt {
+        suppressFaults = true
+        let pa = translate(va, write ? Hart.accStore : Hart.accLoad)
+        suppressFaults = false
+        guard let p = pa, let hp = bus.hostPointer(p) else { return 0 }
+        let page = hp - Int(truncatingIfNeeded: p & 0xFFF)
+        if write {
+            guard bus.isWritableRAM(p) else { return 0 }
+            let ppn = ramPageNumber(page)
+            if ppn >= 0 && (bus.codeFlags[ppn] & storeCheckMask) != 0 { return 0 }
+            let e = wEntry(va)
+            e.pointee.tag = va &>> 12
+            e.pointee.host = page
+            if ppn >= 0 { noteWriteMapped(ppn) }
+        } else {
+            let e = rEntry(va)
+            e.pointee.tag = va &>> 12
+            e.pointee.host = page
+        }
+        return UInt(bitPattern: hp)
+    }
 
     /// Per-slot JIT state of RAM page `ppn`: hit counters and translations.
     /// Kept per physical page (not per decoded page), so translations survive
@@ -575,6 +603,7 @@ extension Hart {
     }
 
     private func resetJITTable(_ t: UnsafeMutablePointer<UInt32>, _ ppn: Int) {
+        jitCodeEpoch &+= 1
         memset(UnsafeMutableRawPointer(t), 0, Decoder.slotsPerPage * 4)
         let gens = jitGens!
         gens[2 * ppn] = bus.codeGen[ppn]
@@ -586,7 +615,83 @@ extension Hart {
     /// A store hit a page with translations: forget them.
     func dropJITTable(_ ppn: Int) {
         bus.codeFlags[ppn] &= ~Hart.jitBit
+        // Translations of other pages that continue into this one check its
+        // code generation (see BlockTranslator.crossGuard).
+        bus.bumpCodeGen(ppn)
         if let tables = jitTables, let t = tables[ppn] { resetJITTable(t, ppn) }
+    }
+
+    /// mstatus bits that select TLBs or enable interrupts: translated code
+    /// stops when an instruction run by `jitStep` changes them.
+    static let jitWatchedStatus: UInt64 = MStatus.SIE | MStatus.MIE | MStatus.SPP | MStatus.MPP |
+        MStatus.MPRV | MStatus.SUM | MStatus.MXR
+
+    /// Translated code reached an instruction it leaves to the interpreter
+    /// (CSR access, atomics, floating point...): run that one instruction.
+    /// Returns 0 to continue with the next instruction, or 1 when translated
+    /// code must stop (trap, privilege or address translation changed, an
+    /// interrupt became pending, code was dropped); jitCtx.pc is then the
+    /// next pc.
+    public func jitStep(_ pc: UInt64, _ raw: UInt32) -> Int32 {
+        let len: UInt64 = (raw & 3) == 3 ? 4 : 2
+        let st = s
+        let priv = st.pointee.priv
+        let satp = st.pointee.satp
+        let status = st.pointee.mstatus & Hart.jitWatchedStatus
+        let mie = st.pointee.mie
+        let mip = st.pointee.mip
+        let epoch = jitCodeEpoch
+        #if JITPROFILE
+        if let cp = jitCodePage(pc) {
+            let d = Decoder.decodeInstruction(cp.host, Int(pc & 0xFFF))
+            if d.raw != raw {
+                Hart.mismatchCount += 1
+                if Hart.mismatchCount <= 8, let log = Hart.stepLog {
+                    log(String(format: "jitStep MISMATCH pc=%llx block start=%llx memory=%x translated=%x", pc, jitCtx.pointee.pc,
+                               d.raw, raw))
+                }
+            }
+        }
+        #endif
+        st.pointee.pc = pc
+        #if JITPROFILE
+        let before = (x[1], x[2], x[10], x[11], x[12], x[13], x[14], x[15])
+        #endif
+        _ = executeLegacy(1)
+        // Writes to x0 land in x[0], which everything else reads as zero.
+        x[0] = 0
+        #if JITPROFILE
+        Hart.stepLogCount += 1
+        if Hart.stepLogCount <= 4 || (Hart.stepLogCount % 200000) == 0, let log = Hart.stepLog {
+            log(String(format: "jitStep U pc=%llx raw=%08x -> pc=%llx a0..a5 %llx %llx %llx %llx %llx %llx -> a0..a5 %llx %llx %llx %llx %llx %llx",
+                       pc, raw, st.pointee.pc, before.2, before.3, before.4, before.5, before.6, before.7,
+                       x[10], x[11], x[12], x[13], x[14], x[15]))
+        }
+        #endif
+        // The caller counts the instruction itself.
+        st.pointee.instret &-= 1
+        if st.pointee.pc == pc &+ len && !st.pointee.breakBatch && st.pointee.priv == priv && st.pointee.satp == satp &&
+            (st.pointee.mstatus & Hart.jitWatchedStatus) == status && st.pointee.mie == mie &&
+            st.pointee.mip == mip && jitCodeEpoch == epoch {
+            return 0
+        }
+        jitCtx.pointee.pc = st.pointee.pc
+        jitCtx.pointee.stop = 1
+        jitResync = true
+        return 1
+    }
+
+    /// Host page and code generation of the RAM page holding the code at
+    /// virtual address `va` (for translations that continue into it), or nil.
+    func jitCodePage(_ va: UInt64) -> (host: UnsafeMutableRawPointer, ppn: Int, gen: UInt32)? {
+        suppressFaults = true
+        let pa = translate(va, Hart.accFetch)
+        suppressFaults = false
+        guard let p = pa, !bus.isGate(p), let hp = bus.hostPointer(p) else { return nil }
+        let page = hp - Int(truncatingIfNeeded: p & 0xFFF)
+        let ppn = ramPageNumber(page)
+        if ppn < 0 { return nil }
+        return (page, ppn, bus.codeGen[ppn])
     }
 
     /// Translation epoch of a RAM page (see `PendingBlock`).
@@ -633,8 +738,13 @@ extension Hart {
 
     /// Decode the instruction for `slot` of the current decoded `page`.
     @inline(never) func decodeSlot(_ slot: UnsafeMutablePointer<DInst>, _ page: UnsafeMutablePointer<DInst>) {
-        let host = s.pointee.decHost!
-        let o = (slot - page) &* 2
+        slot.pointee = Decoder.decodeInstruction(s.pointee.decHost!, (slot - page) &* 2)
+    }
+}
+
+extension Decoder {
+    /// Decode the instruction at byte offset `o` of a host page.
+    static func decodeInstruction(_ host: UnsafeMutableRawPointer, _ o: Int) -> DInst {
         let lo = UInt32((host + o).assumingMemoryBound(to: UInt16.self).pointee)
         if (lo & 3) != 3 {
             let inst = RVC.table[Int(truncatingIfNeeded: lo)]
@@ -643,13 +753,11 @@ extension Hart {
                 d.op = .legacy
                 d.raw = lo
                 d.len = 2
-                slot.pointee = d
-                return
+                return d
             }
             var d = Decoder.decode(inst, raw: lo, len: 2)
             d.op = Decoder.compressedForm(d.op)
-            slot.pointee = d
-            return
+            return d
         }
         if o > 0xFFC {
             // A 32-bit instruction that crosses into the next page.
@@ -657,10 +765,9 @@ extension Hart {
             d.op = .legacy
             d.raw = lo
             d.len = 4
-            slot.pointee = d
-            return
+            return d
         }
         let inst = lo | (UInt32((host + o + 2).assumingMemoryBound(to: UInt16.self).pointee) &<< 16)
-        slot.pointee = Decoder.decode(inst, raw: inst, len: 4)
+        return Decoder.decode(inst, raw: inst, len: 4)
     }
 }

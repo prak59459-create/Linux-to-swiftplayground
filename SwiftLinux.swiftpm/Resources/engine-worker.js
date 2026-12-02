@@ -419,7 +419,7 @@ const env = {
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);

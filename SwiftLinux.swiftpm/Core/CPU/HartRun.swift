@@ -48,6 +48,13 @@ extension Hart {
         var page = Hart.noPage
         var rTLB = s.pointee.rTLB!
         var wTLB = s.pointee.wTLB!
+        #if arch(wasm32)
+        // After translated code returned at an instruction it does not handle,
+        // the interpreter runs that one instruction and then goes back to
+        // `run`, where a translation of the next one may take over.
+        var fromJIT = false
+        var bounceSlot: UnsafeMutablePointer<DInst>? = nil
+        #endif
 
         run: while n < count {
             let off0 = pc &- decBase
@@ -72,9 +79,14 @@ extension Hart {
             }
             var slot = page + Int(truncatingIfNeeded: off0 &>> 1)
             #if arch(wasm32)
+            bounceSlot = nil
             if let jt = s.pointee.decJit {
                 let ji = Int(truncatingIfNeeded: off0 &>> 1)
                 let v = jt[ji]
+                if fromJIT {
+                    fromJIT = false
+                    if v < 0x8000_0000 { bounceSlot = slot }
+                }
                 if v >= 0x8000_0000, jitDispatcher != 0, let cache = jitCache {
                     // Translated code for this entry point: remember it in the
                     // jump cache and let the dispatcher chain blocks from here.
@@ -86,24 +98,40 @@ extension Hart {
                     ce.pointee.priv = priv
                     ctx.pointee.rTLB = rTLB
                     ctx.pointee.wTLB = wTLB
+                    ctx.pointee.xTLB = s.pointee.xTLB
                     ctx.pointee.budget = Int32(truncatingIfNeeded: min(count &- n, 1 << 30))
                     ctx.pointee.pc = pc
                     ctx.pointee.priv = priv
                     ctx.pointee.cache = cache
+                    ctx.pointee.stop = 0
                     let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
                     let done = Int(fn(UnsafeMutableRawPointer(ctx)))
                     jitEntries &+= 1
                     jitInstructions &+= UInt64(done)
+                    if jitResync {
+                        // An instruction run through jitStep changed state the
+                        // loop caches (or trapped).
+                        jitResync = false
+                        n &+= done
+                        pc = ctx.pointee.pc
+                        decBase = UInt64.max
+                        rTLB = s.pointee.rTLB!
+                        wTLB = s.pointee.wTLB!
+                        if s.pointee.breakBatch { break run }
+                        continue run
+                    }
                     if done > 0 {
                         n &+= done
                         pc = ctx.pointee.pc
+                        fromJIT = true
                         continue run
                     }
-                    // Left before its first instruction (TLB miss): interpret it.
+                    // Left before its first instruction: interpret it.
+                    bounceSlot = slot
                 } else if v < jitThreshold {
                     jt[ji] = v &+ 1
                 } else if v == jitThreshold {
-                    queueBlock(page, ji)
+                    queueBlock(page, ji, pc)
                     continue run
                 }
             }
@@ -111,6 +139,12 @@ extension Hart {
             // Straight-line code: walk the slots without recomputing them from
             // pc. Control transfers, page ends and slow paths restart `run`.
             step: while true {
+            #if arch(wasm32)
+            if let b = bounceSlot, b != slot {
+                bounceSlot = nil
+                continue run
+            }
+            #endif
             // Fields are read where they are used: copying the whole slot into
             // locals up front costs more than it saves.
             let d = slot
@@ -161,6 +195,14 @@ extension Hart {
             case .jalr:
                 let target = (x[d.rs1] &+ d.imm) & ~1
                 x[d.rd] = pc &+ d.len
+                #if arch(wasm32)
+                if let h = jalrHints {
+                    // Remembered for translations that follow this jump.
+                    let i = Int(truncatingIfNeeded: (pc &>> 1) & UInt64(Hart.hintCount - 1)) &* 2
+                    h[i] = pc
+                    h[i &+ 1] = target
+                }
+                #endif
                 pc = target
                 continue run
 
@@ -1001,7 +1043,12 @@ extension Hart {
     public static let defaultJITThreshold: UInt32 = 1000
     #if JITPROFILE
     nonisolated(unsafe) public static var profile = [UInt64](repeating: 0, count: 512)
+    nonisolated(unsafe) public static var stepLogCount = 0
+    nonisolated(unsafe) public static var mismatchCount = 0
+    nonisolated(unsafe) public static var stepLog: ((String) -> Void)? = nil
     #endif
+    /// Entries of the indirect jump target hints (`jalrHints`).
+    static let hintCount = 1024
     /// Marker for entry points that cannot be translated.
     static let jitNever: UInt32 = 0x7FFF_FFFF
     /// Marker for entry points whose translation waits in `jitPending`.
@@ -1013,17 +1060,31 @@ extension Hart {
 
     /// Translate the code starting at `index` of the current decoded page and
     /// queue it for compilation.
-    func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int) {
+    func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int, _ pc: UInt64) {
         guard jitInstall != nil, let jt = s.pointee.decJit, let host = s.pointee.decHost else { return }
         let ppn = ramPageNumber(host)
-        guard ppn >= 0, let body = BlockTranslator.translateBody(slots: page, start: index, decode: { i in
-            self.decodeSlot(page + i, page)
-        }) else {
+        let hints = jalrHints
+        let src = BlockTranslator.Source(
+            slots: page,
+            decode: { i in self.decodeSlot(page + i, page) },
+            startVA: pc,
+            page: { va in self.jitCodePage(va) },
+            hint: { va in
+                guard let h = hints else { return nil }
+                let i = Int(truncatingIfNeeded: (va &>> 1) & UInt64(Hart.hintCount - 1)) &* 2
+                return h[i] == va ? h[i &+ 1] : nil
+            },
+            codeGen: bus.codeGen,
+            helper: jitHelper,
+            sidePaths: jitSidePaths,
+            follow: jitFollow)
+        guard ppn >= 0, let r = BlockTranslator.translateBody(src) else {
             jt[index] = Hart.jitNever
             return
         }
+        let (body, deps) = r
         jt[index] = Hart.jitQueued
-        jitPending.append(PendingBlock(ppn: ppn, epoch: jitEpoch(ppn), index: index, body: body))
+        jitPending.append(PendingBlock(ppn: ppn, epoch: jitEpoch(ppn), index: index, body: body, deps: deps))
         jitPendingBytes += body.count
         if jitPending.count >= Hart.jitBatch || jitPendingBytes >= Hart.jitBatchBytes { flushJIT() }
     }
@@ -1061,6 +1122,11 @@ extension Hart {
             let c = UnsafeMutablePointer<JITCacheEntry>.allocate(capacity: JITCache.count)
             c.initialize(repeating: JITCacheEntry(), count: JITCache.count)
             jitCache = c
+            #if JITPROFILE
+            let st = UnsafeMutablePointer<UInt64>.allocate(capacity: 16)
+            st.initialize(repeating: 0, count: 16)
+            jitCtx.pointee.exitStats = st
+            #endif
         }
         let module = BlockTranslator.batchModule(pending.map { $0.body })
         let base = module.withUnsafeBytes { install($0.baseAddress!, $0.count, pending.count) }
@@ -1069,10 +1135,13 @@ extension Hart {
             // The page may have been written meanwhile.
             guard let slot = pendingSlot(p) else { continue }
             slot.pointee = (base + UInt32(i)) | 0x8000_0000
-            // Stores to the page must now drop its translations.
-            if (bus.codeFlags[p.ppn] & Hart.jitBit) == 0, let ram = bus.ram {
-                bus.codeFlags[p.ppn] |= Hart.jitBit
-                purgeWriteTLB(ram.host + (p.ppn << 12))
+            // Stores to the page (and the pages it continues into) must now
+            // drop translations.
+            for q in [p.ppn] + p.deps where (bus.codeFlags[q] & Hart.jitBit) == 0 {
+                if let ram = bus.ram {
+                    bus.codeFlags[q] |= Hart.jitBit
+                    purgeWriteTLB(ram.host + (q << 12))
+                }
             }
         }
     }

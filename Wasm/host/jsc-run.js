@@ -155,7 +155,7 @@ const env = {
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);
@@ -208,6 +208,9 @@ if (ex.engine_profile) {
   const rows = [];
   for (let i = 0; i < 512; i++) { const v = ex.engine_profile(i); if (v > 0) rows.push([i, v]); }
   rows.sort((a, b) => b[1] - a[1]);
+  printErr('[exits] ' + ['end','branch','jump','jalr','spec-miss','ret-miss','page','tlb','step','budget'].map((k,i)=>k+':'+(ex.engine_profile(3000+i)/1e6).toFixed(2)+'M').join(' '));
+  printErr(`[pc] ${ex.engine_profile(2000).toString(16)}`);
+  printErr(`[dispatcher] ${(ex.engine_profile(1000)/1e6).toFixed(2)} M block calls, ${(100*ex.engine_profile(1001)/Math.max(1,ex.engine_profile(1000))).toFixed(1)}% stay in the page, ${(ex.engine_jit_stat(1)/Math.max(1,ex.engine_profile(1000))).toFixed(1)} instructions per call`);
   printErr(`[decoded pages] evict ${ex.engine_profile(300)}, regen ${ex.engine_profile(301)}, fill ${ex.engine_profile(302)}`);
   printErr('[interpreted ops] ' + rows.slice(0, 25).map(([i, v]) => (i >= 256 ? 'legacy/0x' + (i - 256).toString(16) : 'op' + i) + ':' + (v / 1e6).toFixed(1) + 'M').join(' '));
 }

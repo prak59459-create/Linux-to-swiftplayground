@@ -8,7 +8,7 @@ const imports = { env: {
   host_console: () => {}, host_log: () => {}, host_net_tx: () => {}, host_event: () => {},
   jit_install: (p, n, count) => {
     const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-    const inst = new WebAssembly.Instance(m, { env: { memory: mem, table } });
+    const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step } });
     const base = table.grow(count);
     for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
     return base;

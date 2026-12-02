@@ -145,6 +145,11 @@ public final class Bus {
         }
     }
 
+    /// Mark a RAM page's code as changed.
+    public func bumpCodeGen(_ ppn: Int) {
+        if ppn >= 0 && ppn < ramPages { codeGen[ppn] &+= 1 }
+    }
+
     /// Forget all decoded-code bookkeeping (machine reset).
     public func resetCodeTracking() {
         if ramPages > 0 {

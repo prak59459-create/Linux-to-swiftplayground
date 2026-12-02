@@ -62,6 +62,8 @@ func log(_ s: String) {
 // MARK: - State
 
 nonisolated(unsafe) var machine: Machine?
+/// The hart whose translated code runs (TLB fills, see `jit_tlb`).
+nonisolated(unsafe) var jitHart: Hart?
 
 struct Drive: Decodable {
     var path: String
@@ -84,6 +86,9 @@ struct EngineConfig: Decodable {
     var net: Bool?
     var display: [Int]?                // [width, height]
     var jitThreshold: Int?
+    var jitHelper: Int?
+    var jitSidePaths: Bool?
+    var jitFollow: Bool?
 }
 
 // MARK: - Exports
@@ -146,8 +151,15 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
         }
         m.onLog = { s in log(s) }
         if let t = cfg.jitThreshold, t > 0 { m.hart.jitThreshold = UInt32(min(t, 1 << 20)) }
+        if let hp = cfg.jitHelper { m.hart.jitHelper = hp }
+        if let sp = cfg.jitSidePaths { m.hart.jitSidePaths = sp }
+        if let f = cfg.jitFollow { m.hart.jitFollow = f }
+        #if JITPROFILE
+        Hart.stepLog = { s in log(s) }
+        #endif
         if cfg.jit ?? true {
             m.hart.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
+            jitHart = m.hart
         }
         machine = m
         return 0
@@ -174,6 +186,20 @@ public func engineRun(_ budget: Int32) -> Int32 {
 public func engineNetRx(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
     let frame = Array(UnsafeBufferPointer(start: bytes, count: Int(count)))
     bridge?.deliver?(frame)
+}
+
+/// TLB miss in translated code: returns the host address, or 0 to leave.
+@_expose(wasm, "jit_tlb")
+public func jitTLB(_ va: UInt64, _ write: Int32) -> UInt32 {
+    guard let h = jitHart else { return 0 }
+    return UInt32(truncatingIfNeeded: h.jitTLBFill(va, write: write != 0))
+}
+
+/// Translated code runs an instruction it does not translate (see Hart.jitStep).
+@_expose(wasm, "jit_step")
+public func jitStepExport(_ pc: UInt64, _ raw: Int32) -> Int32 {
+    guard let h = jitHart else { return 1 }
+    return h.jitStep(pc, UInt32(bitPattern: raw))
 }
 
 /// Machine control: 1 reboot, 2 power off (hard), 3 boot the n-th UEFI boot
@@ -237,7 +263,13 @@ public func engineJitStat(_ i: Int32) -> Double {
 
 #if JITPROFILE
 @_expose(wasm, "engine_profile")
-public func engineProfile(_ i: Int32) -> Double { return Double(Hart.profile[Int(i)]) }
+public func engineProfile(_ i: Int32) -> Double {
+    if i == 2000 { return Double(machine?.hart.s.pointee.pc ?? 0) }
+    if i >= 3000 && i < 3016 { return Double(machine?.hart.jitCtx.pointee.exitStats?[Int(i - 3000)] ?? 0) }
+    if i == 1000 { return Double(machine?.hart.jitCtx.pointee.calls ?? 0) }
+    if i == 1001 { return Double(machine?.hart.jitCtx.pointee.samePage ?? 0) }
+    return Double(Hart.profile[Int(i)])
+}
 #endif
 
 /// Total instructions executed.
@@ -257,14 +289,27 @@ public func engineLoopbench(_ path: UnsafePointer<UInt8>, _ pathLen: Int32, _ do
     bus.addRAM(ram)
     bus.writeData(0x8000_0000, [UInt8](data))
     let h = Hart(bus: bus)
-    if jit != 0 { h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) } }
+    if jit != 0 {
+        h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
+        jitHart = h
+        if jit == 2 { h.jitFollow = false }
+    }
     h.reset(pc: 0x8000_0000)
     var n: UInt64 = 0
     while h.s.pointee.pc != done && n < 4_000_000_000 {
         n &+= UInt64(h.execute(1 << 16))
         h.jitTick()
     }
+    loopbenchA0 = h.x[10]
     return Double(n)
+}
+
+nonisolated(unsafe) var loopbenchA0: UInt64 = 0
+
+/// a0 after the last engine_loopbench run (low and high 32 bits).
+@_expose(wasm, "engine_loopbench_a0")
+public func engineLoopbenchA0(_ high: Int32) -> Double {
+    return Double(high != 0 ? loopbenchA0 >> 32 : loopbenchA0 & 0xFFFF_FFFF)
 }
 
 #endif // os(WASI)

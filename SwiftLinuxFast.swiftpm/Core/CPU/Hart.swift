@@ -43,10 +43,27 @@ public final class Hart {
     /// number of functions "f0"...) and returns the function table index of
     /// the first, or 0 on failure. Set by the WebAssembly host to enable the JIT.
     public var jitInstall: ((UnsafeRawPointer, Int, Int) -> UInt32)? {
-        didSet { storeCheckMask = codeBit | (jitInstall != nil ? Hart.jitBit : 0) }
+        didSet {
+            storeCheckMask = codeBit | (jitInstall != nil ? Hart.jitBit : 0)
+            if jitInstall != nil && jalrHints == nil {
+                let h = UnsafeMutablePointer<UInt64>.allocate(capacity: Hart.hintCount * 2)
+                h.initialize(repeating: UInt64.max, count: Hart.hintCount * 2)
+                jalrHints = h
+            }
+        }
     }
+    /// Last target of indirect jumps by address (pairs: pc, target).
+    var jalrHints: UnsafeMutablePointer<UInt64>?
     /// Entry points run this many times before they are translated.
     public var jitThreshold: UInt32 = Hart.defaultJITThreshold
+    /// Instruction classes that translated code runs through jitStep (mask):
+    /// CSR accesses, atomics, other integer instructions, cbo (floating point
+    /// is faster through the interpreter).
+    public var jitHelper = 1 | 2 | 8 | 16
+    /// Translate side paths for branches out of blocks (experimental).
+    public var jitSidePaths = false
+    /// Blocks follow jumps into other pages and indirect jumps.
+    public var jitFollow = true
     /// Bits of `Bus.codeFlags` that make this hart's stores take the slow path.
     var storeCheckMask: UInt8
     /// `Bus.codeFlags` bit for pages with translated code (JIT builds; they
@@ -62,6 +79,14 @@ public final class Hart {
     /// Per RAM page: nonzero when this hart may have a write-TLB entry for it
     /// (lets `purgeWriteTLB` skip the scan for pages never written through it).
     var writeMapped: UnsafeMutablePointer<UInt8>?
+    /// Translate without raising page / access faults (TLB fills for translated code).
+    var suppressFaults = false
+    /// Incremented whenever decoded or translated code is dropped (translated
+    /// code that ran an instruction through `jitStep` must then stop).
+    var jitCodeEpoch: UInt32 = 0
+    /// Set by `jitStep` when translated code stopped because state that the
+    /// interpreter caches changed (privilege, address translation, code).
+    var jitResync = false
     /// JIT statistics: entries into translated code and instructions run there.
     public var jitEntries: UInt64 = 0
     public var jitInstructions: UInt64 = 0
@@ -330,11 +355,13 @@ public final class Hart {
     }
 
     @inline(never) func pageFault(_ va: UInt64, _ acc: Int) {
+        if suppressFaults { return }
         let cause: UInt64 = acc == Hart.accFetch ? Cause.instPageFault : (acc == Hart.accLoad ? Cause.loadPageFault : Cause.storePageFault)
         raiseException(cause, va)
     }
 
     @inline(never) func accessFault(_ va: UInt64, _ acc: Int) {
+        if suppressFaults { return }
         let cause: UInt64 = acc == Hart.accFetch ? Cause.instAccessFault : (acc == Hart.accLoad ? Cause.loadAccessFault : Cause.storeAccessFault)
         raiseException(cause, va)
     }
