@@ -105,7 +105,7 @@ struct VMSettingsView: View {
                 }
             }
             if vm.usesJIT(available: VMSession.remoteEngineFactory != nil) {
-                Text("JIT: 命令をWebKitでネイティブコードに変換して実行します（最速）。CPUは1コアになり、iPadとのファイル共有は使えません。")
+                Text("JIT: 命令をWebKitでネイティブコードに変換して実行します（最速）。CPUは1コアになり、iPadとのファイル共有は使えません。メモリは最大 2016 MB です（それより多い設定でも 2016 MB で起動します）。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             } else {

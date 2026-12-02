@@ -150,7 +150,16 @@ public final class Machine {
         self.config = config
         bootNs = Machine.monotonicNs()
         let ramSize = UInt64(max(64, config.memoryMB)) * 1024 * 1024
+        #if os(WASI)
+        // As much of the requested memory as the browser gives (at least 128 MB).
+        if let (p, n) = MemoryRegion.reserveLinear(upTo: ramSize, minimum: 128 << 20) {
+            ram = MemoryRegion(base: MemMap.ramBase, size: n & ~UInt64(0xF_FFFF), zeroedHost: p)
+        } else {
+            ram = MemoryRegion(base: MemMap.ramBase, size: min(ramSize, 1024 << 20))
+        }
+        #else
         ram = MemoryRegion(base: MemMap.ramBase, size: ramSize)
+        #endif
         bus.addRAM(ram)
         var n = max(1, min(8, config.cpus))
         if case .firmware = config.boot { n = 1 }     // M-mode firmware: single hart
