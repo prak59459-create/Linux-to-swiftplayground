@@ -89,6 +89,21 @@ func overflowS(_ negative: Bool, _ rm: UInt64) -> Float {
     }
 }
 
+/// The round-to-nearest result overflowed. `half` + `halfErr` is half the
+/// exact value (`half` rounded to nearest). When rounding toward zero and the
+/// exact value is below 2^1024, the result is the largest finite value
+/// (inexact, but no overflow: overflow is decided after rounding).
+func overflowCheckedD(_ negative: Bool, _ rm: UInt64, _ half: Double, _ halfErr: Double, _ fl: inout UInt64) -> Double {
+    let towardZero = rm == 1 || (rm == 2 && !negative) || (rm == 3 && negative)
+    let m = abs(half)
+    if towardZero && (m < 0x1p1023 || (m == 0x1p1023 && halfErr != 0 && (halfErr < 0) != negative)) {
+        fl |= FFlag.NX
+        return negative ? -Double.greatestFiniteMagnitude : Double.greatestFiniteMagnitude
+    }
+    fl |= FFlag.OF | FFlag.NX
+    return overflowD(negative, rm)
+}
+
 /// Exact product a * b = hi + lo (Dekker), for |a|, |b| in [2^-450, 2^450):
 /// no overflow, and no underflow of lo. Much faster than `fma` on hosts
 /// without a fused multiply-add instruction (WebAssembly).
@@ -155,7 +170,12 @@ extension Hart {
             return (Double(bitPattern: canonicalNaND), fl)
         }
         if r.isInfinite {
-            if a.isFinite && b.isFinite { fl |= FFlag.OF | FFlag.NX; r = overflowD(r < 0, rm) }
+            if a.isFinite && b.isFinite {
+                let ha = a * 0.5, hb = b * 0.5
+                let h = ha + hb
+                let hbb = h - ha
+                r = overflowCheckedD(r < 0, rm, h, (ha - (h - hbb)) + (hb - hbb), &fl)
+            }
             return (r, fl)
         }
         let bb = r - a
@@ -164,9 +184,10 @@ extension Hart {
             fl |= FFlag.NX
             r = adjustD(r, err, rm)
             if r.isSubnormal || r == 0 { fl |= FFlag.UF }
+            if r.isInfinite { fl |= FFlag.OF }
         }
         // Exact zero sum: sign is -0 only in RDN mode (x + -x)
-        if r == 0 && err == 0 && a == -b && a != 0 {
+        if r == 0 && err == 0 && a.sign != b.sign {
             r = rm == 2 ? -0.0 : 0.0
         }
         return (r, fl)
@@ -181,10 +202,37 @@ extension Hart {
             return (Double(bitPattern: canonicalNaND), fl)
         }
         if r.isInfinite {
-            if a.isFinite && b.isFinite { fl |= FFlag.OF | FFlag.NX; r = overflowD(r.sign == .minus, rm) }
+            if a.isFinite && b.isFinite {
+                let ha = a * 0.5
+                let h = ha * b
+                r = overflowCheckedD(r.sign == .minus, rm, h, h.isFinite ? (-h).addingProduct(ha, b) : 0, &fl)
+            }
             return (r, fl)
         }
-        let err = exactProductSafe(a, b) ? exactProduct(a, b).1 : (-r).addingProduct(a, b)
+        if abs(r) <= Double.leastNormalMagnitude && a != 0 && b != 0 {
+            // Near or below the smallest normal: residual at a scaled exponent.
+            let (sm, lg) = abs(a) <= abs(b) ? (a, b) : (b, a)
+            let ss = sm * 0x1p600
+            let p = ss * lg
+            let pe = p.isNormal ? (-p).addingProduct(ss, lg) : 0
+            let d = p - r * 0x1p600
+            var e = d + pe
+            if e == 0 && p == 0 { e = r.sign == .minus ? -1 : 1 }
+            if e == 0 { return (r, fl) }
+            return tinyAdjust(r, e, pe == 0 && abs(d) == 0x1p-475, rm, fl)
+        }
+        var err: Double
+        if exactProductSafe(a, b) {
+            err = exactProduct(a, b).1
+        } else if min(abs(a), abs(b)) < 0x1p-900 {
+            // A tiny operand: the residual could be below the smallest subnormal.
+            let (sm, lg) = abs(a) <= abs(b) ? (a, b) : (b, a)
+            let es = (-(r * 0x1p600)).addingProduct(sm * 0x1p600, lg)
+            let mag = abs(es) == r.ulp * 0x1p599 ? r.ulp / 2 : max(r.ulp / 4, Double.leastNonzeroMagnitude)
+            err = es == 0 ? 0 : (es > 0 ? mag : -mag)
+        } else {
+            err = (-r).addingProduct(a, b)
+        }
         if err != 0 || (r == 0 && a != 0 && b != 0) {
             fl |= FFlag.NX
             if r == 0 {
@@ -195,6 +243,7 @@ extension Hart {
             } else {
                 r = adjustD(r, err, rm)
                 if r.isSubnormal || abs(r) < Double.leastNormalMagnitude { fl |= FFlag.UF }
+                if r.isInfinite { fl |= FFlag.OF }
             }
         }
         return (r, fl)
@@ -210,14 +259,32 @@ extension Hart {
             return (Double(bitPattern: canonicalNaND), fl)
         }
         if r.isInfinite {
-            if a.isFinite && b != 0 { fl |= FFlag.OF | FFlag.NX; r = overflowD(r < 0, rm) }
+            if a.isFinite && b != 0 {
+                let ha = a * 0.5
+                let h = ha / b
+                var he: Double = 0
+                if h.isFinite {
+                    let rem = ha.addingProduct(-h, b)
+                    he = rem == 0 ? 0 : (((rem > 0) == (b > 0)) ? 1 : -1)
+                }
+                r = overflowCheckedD(r < 0, rm, h, he, &fl)
+            }
             return (r, fl)
         }
         if b.isInfinite || a == 0 { return (r, fl) }
-        let rem = a.addingProduct(-r, b)
+        if abs(r) <= Double.leastNormalMagnitude && b.isNormal {
+            let rem = (a * 0x1p600).addingProduct(-(r * 0x1p600), b)
+            if rem == 0 { return (r, fl) }
+            let e: Double = (rem > 0) == (b > 0) ? 1 : -1
+            return tinyAdjust(r, e, abs(rem) == 0x1p-475 * abs(b), rm, fl)
+        }
+        let scaled = abs(a) < 0x1p-900
+        let rem = scaled ? (a * 0x1p600).addingProduct(-(r * 0x1p600), b) : a.addingProduct(-r, b)
         if rem != 0 || (r == 0 && a != 0) {
             fl |= FFlag.NX
-            let errSign: Double = ((rem > 0) == (b > 0)) ? 1 : -1
+            // exact - r = rem / b: an exact tie, or just its direction.
+            let mag = abs(rem) == r.ulp / 2 * abs(b) * (scaled ? 0x1p600 : 1) ? r.ulp / 2 : max(r.ulp / 4, Double.leastNonzeroMagnitude)
+            let errSign: Double = ((rem > 0) == (b > 0)) ? mag : -mag
             if r == 0 {
                 fl |= FFlag.UF
                 let neg = (a.sign == .minus) != (b.sign == .minus)
@@ -226,6 +293,7 @@ extension Hart {
             } else {
                 r = adjustD(r, rem == 0 ? 0 : errSign, rm)
                 if r.isSubnormal { fl |= FFlag.UF }
+                if r.isInfinite { fl |= FFlag.OF }
             }
         }
         return (r, fl)
@@ -263,13 +331,15 @@ extension Hart {
                 v = Double(bitPattern: (ve > 0) == (v > 0) ? v.bitPattern &+ 1 : v.bitPattern &- 1)
             }
             var r = th + v
+            if abs(r) <= Double.leastNormalMagnitude { return fmaTiny(a, b, c, c.addingProduct(a, b), rm) }
             var fl: UInt64 = 0
             // Residual exact - r (as in the general case below).
             let resid = ((th - r) + tl) + pe
             if resid != 0 {
                 fl |= FFlag.NX
                 r = adjustD(r, resid, rm)
-                if r.isSubnormal { fl |= FFlag.UF }
+                if r.isSubnormal || r == 0 { fl |= FFlag.UF }
+                if r.isInfinite { fl |= FFlag.OF }
             }
             return (r, fl)
         }
@@ -281,25 +351,126 @@ extension Hart {
             if !a.isNaN && !b.isNaN && !c.isNaN { fl |= FFlag.NV }
             return (Double(bitPattern: canonicalNaND), fl)
         }
+        if abs(r) <= Double.leastNormalMagnitude && a.isFinite && b.isFinite && c.isFinite {
+            let (tr, tf) = fmaTiny(a, b, c, r, rm)
+            return (tr, tf | fl)
+        }
         if r.isInfinite {
             if a.isFinite && b.isFinite && c.isFinite { fl |= FFlag.OF | FFlag.NX; r = overflowD(r < 0, rm) }
             return (r, fl)
         }
         // Estimate the residual exact - r.
+        if a != 0 && b != 0 && min(abs(a), abs(b)) < 0x1p-900 {
+            // A tiny operand: work at a scaled exponent so no residual is lost.
+            var resid: Double
+            if abs(c) >= 0x1p424 {
+                resid = (a.sign == .minus) != (b.sign == .minus) ? -1 : 1   // far below c's last bit
+            } else {
+                let (sm, lg) = abs(a) <= abs(b) ? (a, b) : (b, a)
+                let ss = sm * 0x1p600
+                let p = ss * lg
+                let pe = p.isNormal ? (-p).addingProduct(ss, lg) : 0
+                let sc = c * 0x1p600, rs = r * 0x1p600
+                let s1 = sc - rs
+                let b1 = s1 - sc
+                let e1 = (sc - (s1 - b1)) + (-rs - b1)
+                let s2 = s1 + p
+                let b2 = s2 - s1
+                let e2 = (s1 - (s2 - b2)) + (p - b2)
+                resid = s2 + ((e1 + e2) + pe)
+                if resid == 0 && p == 0 { resid = (a.sign == .minus) != (b.sign == .minus) ? -1 : 1 }
+                if resid != 0 && abs(s2) == r.ulp * 0x1p599 && e1 + e2 + pe == 0 {
+                    resid = r.ulp / 2 * (s2 > 0 ? 1 : -1)   // an exact tie
+                } else if resid != 0 {
+                    let mag = max(r.ulp / 4, Double.leastNonzeroMagnitude)
+                    resid = resid > 0 ? mag : -mag
+                }
+            }
+            if resid != 0 {
+                fl |= FFlag.NX
+                r = adjustD(r, resid, rm)
+                if r.isSubnormal || r == 0 { fl |= FFlag.UF }
+                if r.isInfinite { fl |= FFlag.OF }
+            }
+            return (r, fl)
+        }
         let p = a * b
         if p.isFinite {
             let pe = (-p).addingProduct(a, b)
             let sum = p + c
             let bb = sum - p
             let se = (p - (sum - bb)) + (c - bb)
-            let resid = ((sum - r) + se) + pe
+            var resid = ((sum - r) + se) + pe
+            if resid == 0 && p == 0 && pe == 0 && a != 0 && b != 0 {
+                // The product is below the smallest subnormal: only its sign is left.
+                resid = (a.sign == .minus) != (b.sign == .minus) ? -Double.leastNonzeroMagnitude : Double.leastNonzeroMagnitude
+            }
             if resid != 0 {
                 fl |= FFlag.NX
                 r = adjustD(r, resid, rm)
-                if r.isSubnormal { fl |= FFlag.UF }
+                if r.isSubnormal || r == 0 { fl |= FFlag.UF }
+                if r.isInfinite { fl |= FFlag.OF }
             }
         }
         return (r, fl)
+    }
+
+    /// Directed rounding of a result r (round-to-nearest, |r| <= the smallest
+    /// normal) whose exact value differs from it in the direction of `e`;
+    /// `tie`: the exact value is halfway between r and its neighbour.
+    func tinyAdjust(_ r0: Double, _ e: Double, _ tie: Bool, _ rm: UInt64, _ flIn: UInt64) -> (Double, UInt64) {
+        var r = r0
+        switch rm {
+        case 1:
+            if r > 0 && e < 0 { r = r.nextDown } else if r < 0 && e > 0 { r = r.nextUp }
+        case 2:
+            if e < 0 { r = r.nextDown }
+        case 3:
+            if e > 0 { r = r.nextUp }
+        case 4:
+            if tie && (r == 0 || (r > 0) == (e > 0)) { r = e > 0 ? r.nextUp : r.nextDown }
+        default:
+            break
+        }
+        var fl = flIn | FFlag.NX
+        if abs(r) < Double.leastNormalMagnitude { fl |= FFlag.UF }
+        return (r, fl)
+    }
+
+    /// Fused multiply-add with a result near or below the smallest normal
+    /// (all operands finite; `r` is the round-to-nearest result).
+    func fmaTiny(_ a: Double, _ b: Double, _ c: Double, _ r0: Double, _ rm: UInt64) -> (Double, UInt64) {
+        var r = r0
+        var e: Double = 0
+        var tie = false
+        if a != 0 && b != 0 && abs(c) < 0x1p-76 {
+            // With |c| >= 2^-76 a result this small can only be exact.
+            let (sm, lg) = abs(a) <= abs(b) ? (a, b) : (b, a)
+            let ss = sm * 0x1p600
+            let p = ss * lg
+            let pe = p.isNormal ? (-p).addingProduct(ss, lg) : 0
+            let sc = c * 0x1p600, rs = r * 0x1p600
+            let s1 = sc - rs
+            let b1 = s1 - sc
+            let e1 = (sc - (s1 - b1)) + (-rs - b1)
+            let s2 = s1 + p
+            let b2 = s2 - s1
+            let e2 = (s1 - (s2 - b2)) + (p - b2)
+            let tail = (e1 + e2) + pe
+            e = s2 + tail
+            if e == 0 && s2 == 0 && tail == 0 && p == 0 {
+                // The product is below the smallest subnormal even scaled: only its sign is left.
+                e = (a.sign == .minus) != (b.sign == .minus) ? -1 : 1
+            }
+            tie = abs(s2) == 0x1p-475 && tail == 0
+        }
+        if e != 0 { return tinyAdjust(r, e, tie, rm, 0) }
+        if r == 0 {
+            // Exact zero: -0 only for two negative terms, or opposite signs when rounding down.
+            let productNegative = (a.sign == .minus) != (b.sign == .minus)
+            if productNegative != (c.sign == .minus) { r = rm == 2 ? -0.0 : 0.0 } else { r = productNegative ? -0.0 : 0.0 }
+        }
+        return (r, 0)
     }
 
     // MARK: - Arithmetic (Float, via Double where exact)
@@ -315,7 +486,7 @@ extension Hart {
         let sum = da + db
         let bb = sum - da
         let e2 = (da - (sum - bb)) + (db - bb)
-        return roundToS(sum, rm, fl, exactZeroSign: a == -b && a != 0, extraErr: e2)
+        return roundToS(sum, rm, fl, exactZeroSign: a.sign != b.sign, extraErr: e2)
     }
 
     func mulS(_ a: Float, _ b: Float, _ rm: UInt64) -> (Float, UInt64) {
@@ -378,24 +549,46 @@ extension Hart {
         let sum = p + Double(c)
         let bb = sum - p
         let se = (p - (sum - bb)) + (Double(c) - bb)
-        return roundToS(sum, rm, fl, exactZeroSign: false, extraErr: se)
+        let productNegative = (a.sign == .minus) != (b.sign == .minus)
+        return roundToS(sum, rm, fl, exactZeroSign: productNegative != (c.sign == .minus), extraErr: se)
     }
 
     /// Round an (almost) exact double to single precision with rounding mode and flags.
     func roundToS(_ v: Double, _ rm: UInt64, _ flIn: UInt64, exactZeroSign: Bool, extraErr: Double = 0) -> (Float, UInt64) {
         var fl = flIn
+        // Infinite operands give an exact infinity (no flags).
+        if !v.isFinite { return (Float(v), fl) }
         if v == 0 && extraErr == 0 {
             if exactZeroSign { return (rm == 2 ? -0.0 : 0.0, fl) }
             return (Float(v), fl)
         }
         var r = Float(v)
         if r.isInfinite && v.isFinite {
+            // Overflow is decided after rounding: toward zero, values below 2^128 give the largest finite value.
+            let neg = v < 0
+            let towardZero = rm == 1 || (rm == 2 && !neg) || (rm == 3 && neg)
+            let m = abs(v)
+            let errTowardZero = extraErr != 0 && (extraErr < 0) != neg
+            if (towardZero && (m < 0x1p128 || (m == 0x1p128 && errTowardZero))) ||
+               ((rm == 0 || rm == 4) && m == 0x1p128 - 0x1p103 && errTowardZero) {
+                return (neg ? -Float.greatestFiniteMagnitude : Float.greatestFiniteMagnitude, fl | FFlag.NX)
+            }
             fl |= FFlag.OF | FFlag.NX
-            return (overflowS(v < 0, rm), fl)
+            return (overflowS(neg, rm), fl)
         }
-        let err = (v - Double(r)) + extraErr
+        let diff = v - Double(r)
+        let err = diff + extraErr
         if err != 0 {
             fl |= FFlag.NX
+            if (rm == 0 || rm == 4) && extraErr != 0 && diff != 0 && (diff > 0) == (extraErr > 0) && r.isFinite {
+                // v sits exactly between two floats but the exact value is past
+                // the midpoint: round to the other neighbour.
+                let other = diff > 0 ? r.nextUp : r.nextDown
+                if abs(diff) * 2 == abs(Double(other) - Double(r)) { r = other }
+                if r.isInfinite { fl |= FFlag.OF }
+                if r.isSubnormal || abs(r) < Float.leastNormalMagnitude { fl |= FFlag.UF }
+                return (r, fl)
+            }
             if r == 0 {
                 let neg = (v < 0) || (v == 0 && extraErr < 0)
                 fl |= FFlag.UF
@@ -511,9 +704,12 @@ extension Hart {
         let rs2 = Int((inst >> 20) & 31)
         let f3 = (inst >> 12) & 7
         switch opcode {
-        case 0x07: // FLW / FLD
+        case 0x07: // FLH / FLW / FLD
             let addr = x[rs1] &+ immI(inst)
-            if f3 == 2 {
+            if f3 == 1 {
+                guard let v = load16(addr) else { return }
+                f[rd] = 0xFFFF_FFFF_FFFF_0000 | v
+            } else if f3 == 2 {
                 guard let v = load32(addr) else { return }
                 f[rd] = 0xFFFF_FFFF_0000_0000 | v
             } else if f3 == 3 {
@@ -523,9 +719,11 @@ extension Hart {
             setFSDirty()
             s.pointee.pc = s.pointee.pc &+ ilen
             return
-        case 0x27: // FSW / FSD
+        case 0x27: // FSH / FSW / FSD
             let addr = x[rs1] &+ immS(inst)
-            if f3 == 2 {
+            if f3 == 1 {
+                if !store16(addr, f[rs2]) { return }
+            } else if f3 == 2 {
                 if !store32(addr, f[rs2]) { return }
             } else if f3 == 3 {
                 if !store64(addr, f[rs2]) { return }
@@ -629,28 +827,74 @@ extension Hart {
             var fl: UInt64 = 0
             if a.isSignalingNaN || b.isSignalingNaN { fl = FFlag.NV }
             var r: Float
+            let isMin = f3 == 0 || f3 == 2
+            if f3 > 3 { illegal(raw); return }
             if a.isNaN && b.isNaN { r = Float(bitPattern: canonicalNaNS) }
+            else if (a.isNaN || b.isNaN) && f3 >= 2 { r = Float(bitPattern: canonicalNaNS) }
             else if a.isNaN { r = b }
             else if b.isNaN { r = a }
-            else if a == b { r = (f3 == 0) == (a.sign == .minus) ? a : b }
-            else if f3 == 0 { r = a < b ? a : b }
-            else if f3 == 1 { r = a > b ? a : b }
-            else { illegal(raw); return }
+            else if a == b { r = isMin == (a.sign == .minus) ? a : b }
+            else if isMin { r = a < b ? a : b }
+            else { r = a > b ? a : b }
             writeS(rd, r); raiseFlags(fl)
         case 0x15:
             let a = readD(rs1), b = readD(rs2)
             var fl: UInt64 = 0
             if a.isSignalingNaN || b.isSignalingNaN { fl = FFlag.NV }
             var r: Double
+            let isMin = f3 == 0 || f3 == 2
+            if f3 > 3 { illegal(raw); return }
             if a.isNaN && b.isNaN { r = Double(bitPattern: canonicalNaND) }
+            else if (a.isNaN || b.isNaN) && f3 >= 2 { r = Double(bitPattern: canonicalNaND) }
             else if a.isNaN { r = b }
             else if b.isNaN { r = a }
-            else if a == b { r = (f3 == 0) == (a.sign == .minus) ? a : b }
-            else if f3 == 0 { r = a < b ? a : b }
-            else if f3 == 1 { r = a > b ? a : b }
-            else { illegal(raw); return }
+            else if a == b { r = isMin == (a.sign == .minus) ? a : b }
+            else if isMin { r = a < b ? a : b }
+            else { r = a > b ? a : b }
             writeD(rd, r); raiseFlags(fl)
         // ---- precision conversion
+        case 0x20 where rs2 == 2: // FCVT.S.H
+            var fl: UInt64 = 0
+            writeSBits(rd, UInt32(halfToSingle(readHBits(rs1), &fl)))
+            raiseFlags(fl)
+        case 0x21 where rs2 == 2: // FCVT.D.H
+            var fl: UInt64 = 0
+            let single = Float(bitPattern: UInt32(halfToSingle(readHBits(rs1), &fl)))
+            f[rd] = single.isNaN ? canonicalNaND : Double(single).bitPattern
+            raiseFlags(fl)
+        case 0x22: // FCVT.H.S / FCVT.H.D
+            if rm > 4 || rs2 > 1 { illegal(raw); return }
+            var fl: UInt64 = 0
+            let h = rs2 == 0 ? singleToHalf(UInt64(readSBits(rs1)), rm, &fl) : doubleToHalf(f[rs1], rm, &fl)
+            f[rd] = 0xFFFF_FFFF_FFFF_0000 | h
+            raiseFlags(fl)
+        case 0x20 where rs2 == 4 || rs2 == 5, 0x21 where rs2 == 4 || rs2 == 5: // FROUND / FROUNDNX (Zfa)
+            if rm > 4 { illegal(raw); return }
+            var fl: UInt64 = 0
+            if f7 == 0x20 {
+                let a = readS(rs1)
+                var r = a
+                if a.isNaN {
+                    if a.isSignalingNaN { fl = FFlag.NV }
+                    r = Float(bitPattern: canonicalNaNS)
+                } else if a.isFinite {
+                    r = a.rounded(roundingRule(rm))
+                    if rs2 == 5 && r != a { fl = FFlag.NX }
+                }
+                writeS(rd, r)
+            } else {
+                let a = readD(rs1)
+                var r = a
+                if a.isNaN {
+                    if a.isSignalingNaN { fl = FFlag.NV }
+                    r = Double(bitPattern: canonicalNaND)
+                } else if a.isFinite {
+                    r = a.rounded(roundingRule(rm))
+                    if rs2 == 5 && r != a { fl = FFlag.NX }
+                }
+                writeD(rd, r)
+            }
+            raiseFlags(fl)
         case 0x20: // FCVT.S.D
             if rs2 != 1 || rm > 4 { illegal(raw); return }
             let a = readD(rs1)
@@ -696,12 +940,26 @@ extension Hart {
             case 0: // FLE
                 if unordered { raiseFlags(FFlag.NV) }
                 x[rd] = (!unordered && (lt || eq)) ? 1 : 0
+            case 4: // FLEQ (Zfa)
+                if snan { raiseFlags(FFlag.NV) }
+                x[rd] = (!unordered && (lt || eq)) ? 1 : 0
+            case 5: // FLTQ (Zfa)
+                if snan { raiseFlags(FFlag.NV) }
+                x[rd] = (!unordered && lt) ? 1 : 0
             default: illegal(raw); return
             }
             s.pointee.pc = s.pointee.pc &+ ilen
             if s.pointee.fflags != 0 { setFSDirty() }
             return
         // ---- float -> int
+        case 0x61 where rs2 == 8: // FCVTMOD.W.D (Zfa)
+            if f3 != 1 { illegal(raw); return }
+            let (r, fl) = fcvtmod(readD(rs1))
+            x[rd] = r
+            raiseFlags(fl)
+            s.pointee.pc = s.pointee.pc &+ ilen
+            if fl != 0 { setFSDirty() }
+            return
         case 0x60, 0x61:
             if rm > 4 || rs2 > 3 { illegal(raw); return }
             let v: Double = f7 == 0x60 ? Double(readS(rs1)) : readD(rs1)
@@ -742,6 +1000,17 @@ extension Hart {
             } else { illegal(raw); return }
             s.pointee.pc = s.pointee.pc &+ ilen
             return
+        case 0x72: // FMV.X.H
+            if rs2 != 0 || f3 != 0 { illegal(raw); return }
+            x[rd] = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: f[rs1])))
+            s.pointee.pc = s.pointee.pc &+ ilen
+            return
+        case 0x7A: // FMV.H.X
+            if rs2 != 0 || f3 != 0 { illegal(raw); return }
+            f[rd] = 0xFFFF_FFFF_FFFF_0000 | (x[rs1] & 0xFFFF)
+        case 0x78 where rs2 == 1, 0x79 where rs2 == 1: // FLI.S / FLI.D (Zfa)
+            if f3 != 0 { illegal(raw); return }
+            if f7 == 0x78 { writeSBits(rd, Hart.fliS[rs1]) } else { f[rd] = Hart.fliD[rs1] }
         case 0x78:
             if rs2 != 0 || f3 != 0 { illegal(raw); return }
             writeSBits(rd, UInt32(truncatingIfNeeded: x[rs1]))
@@ -753,5 +1022,52 @@ extension Hart {
         }
         setFSDirty()
         s.pointee.pc = s.pointee.pc &+ ilen
+    }
+
+    // MARK: - Zfa and Zfhmin helpers
+
+    /// FLI constants (Zfa), indexed by rs1.
+    static let fliValues: [Double] = [
+        -1.0, 0 /* minimum positive normal */, 0x1p-16, 0x1p-15, 0x1p-8, 0x1p-7, 0.0625, 0.125,
+        0.25, 0.3125, 0.375, 0.4375, 0.5, 0.625, 0.75, 0.875,
+        1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+        8.0, 16.0, 128.0, 256.0, 0x1p15, 0x1p16, Double.infinity, 0 /* canonical NaN */,
+    ]
+    static let fliS: [UInt32] = fliValues.enumerated().map { i, v in
+        if i == 1 { return Float.leastNormalMagnitude.bitPattern }
+        if i == 31 { return canonicalNaNS }
+        return Float(v).bitPattern
+    }
+    static let fliD: [UInt64] = fliValues.enumerated().map { i, v in
+        if i == 1 { return Double.leastNormalMagnitude.bitPattern }
+        if i == 31 { return canonicalNaND }
+        return v.bitPattern
+    }
+
+    /// A NaN-boxed half-precision register value (canonical NaN if not boxed).
+    @inline(__always) func readHBits(_ i: Int) -> UInt64 {
+        let b = f[i]
+        if (b >> 16) != 0xFFFF_FFFF_FFFF { return 0x7E00 }
+        return b & 0xFFFF
+    }
+
+    /// FCVTMOD.W.D: truncate to an integer and keep its low 32 bits, sign-extended.
+    func fcvtmod(_ a: Double) -> (UInt64, UInt64) {
+        if !a.isFinite { return (0, FFlag.NV) }
+        let t = a.rounded(.towardZero)
+        var fl: UInt64 = 0
+        if t >= 2147483648.0 || t < -2147483648.0 { fl = FFlag.NV } else if t != a { fl = FFlag.NX }
+        let bits = a.bitPattern
+        let exp = Int((bits >> 52) & 0x7FF)
+        var low: UInt64
+        if exp < 1023 {
+            low = 0
+        } else {
+            let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | (1 << 52)
+            let e = exp - 1023
+            if e <= 52 { low = mant >> UInt64(52 - e) } else if e - 52 < 64 { low = mant << UInt64(e - 52) } else { low = 0 }
+        }
+        if a < 0 { low = 0 &- low }
+        return (UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: low))), fl)
     }
 }

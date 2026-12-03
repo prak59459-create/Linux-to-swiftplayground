@@ -208,31 +208,40 @@ extension UEFIFirmware {
               String(decoding: brvd[7..<30], as: UTF8.self) == "EL TORITO SPECIFICATION" else { return [] }
         let catLBA = UEFIFirmware.le32(brvd, 0x47)
         guard let cat = st.readBytes(catLBA * 2048, 2048), cat[0] == 1, cat[30] == 0x55, cat[31] == 0xAA else { return [] }
+        // Like EDK2, every bootable entry becomes a child device whatever its
+        // platform ID: non-x86 ISOs (openSUSE's riscv64 media, for one) put
+        // the EFI FAT image in the default entry with platform 0. Entries that
+        // hold no FAT file system are simply never offered as boot options.
         var results = [EFIBlockDevice]()
+        var seen = Set<UInt64>()
         var entryIndex: UInt32 = 0
         func addEntry(_ e: [UInt8]) {
             entryIndex += 1
             guard e[0] == 0x88 else { return }
             let sectors = UEFIFirmware.le16(e, 6)
             let rba = UEFIFirmware.le32(e, 8)
+            guard rba != 0, !seen.contains(rba) else { return }
             var size = sectors * 512
             let start = rba * 2048
-            if sectors <= 1, let bpb = st.readBytes(start, 512) {
+            if let bpb = st.readBytes(start, 512), bpb[510] == 0x55, bpb[511] == 0xAA {
+                // The catalog's 16-bit sector count is often 0, 1 or capped;
+                // the FAT boot sector knows the real volume size.
                 let ts16 = UEFIFirmware.le16(bpb, 19), ts32 = UEFIFirmware.le32(bpb, 32)
                 let bps = UEFIFirmware.le16(bpb, 11)
-                size = (ts16 != 0 ? ts16 : ts32) * (bps == 0 ? 512 : bps)
+                let fatSize = (ts16 != 0 ? ts16 : ts32) * UInt64(bps)
+                if [512, 1024, 2048, 4096].contains(bps), fatSize > size, start + fatSize <= st.size { size = fatSize }
             }
             guard size > 0, start + size <= st.size else { return }
+            seen.insert(rba)
             let p = EFIBlockDevice(storage: st, offset: start, size: size, blockSize: 2048, isPartition: true, removable: true)
             p.isESP = true
             p.devicePath = disk.devicePath + DevicePath.cdrom(entry: entryIndex, start: rba, size: (size + 2047) / 2048)
             p.label = "El Torito EFI image"
             results.append(p)
         }
-        // Validation entry platform + default entry
-        let platform = cat[1]
-        if platform == 0xEF { addEntry(Array(cat[32..<64])) } else { entryIndex += 1 }
-        // Section headers
+        // EFI sections first so that their images win over a BIOS default.
+        var efi = [[UInt8]](), other = [[UInt8]]()
+        if cat[1] == 0xEF { efi.append(Array(cat[32..<64])) } else { other.append(Array(cat[32..<64])) }
         var off = 64
         while off + 32 <= cat.count {
             let hdr = cat[off]
@@ -242,11 +251,13 @@ extension UEFIFirmware {
             off += 32
             for _ in 0..<n {
                 guard off + 32 <= cat.count else { break }
-                if plat == 0xEF { addEntry(Array(cat[off..<(off + 32)])) } else { entryIndex += 1 }
+                let e = Array(cat[off..<(off + 32)])
+                if plat == 0xEF { efi.append(e) } else { other.append(e) }
                 off += 32
             }
             if hdr == 0x91 { break }
         }
+        for e in efi + other { addEntry(e) }
         return results
     }
 }

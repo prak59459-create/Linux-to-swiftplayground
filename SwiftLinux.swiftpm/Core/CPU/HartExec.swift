@@ -422,8 +422,18 @@ extension Hart {
                     executeCSR(inst, raw, ilen)
                 }
 
-            case 0x07, 0x27, 0x43, 0x47, 0x4B, 0x4F, 0x53:
+            case 0x07, 0x27:
+                if f3 == 0 || f3 >= 5 {
+                    executeVectorMem(inst, raw, store: (inst & 0x7F) == 0x27)
+                } else {
+                    executeFP(inst, raw, ilen)
+                }
+
+            case 0x43, 0x47, 0x4B, 0x4F, 0x53:
                 executeFP(inst, raw, ilen)
+
+            case 0x57: // OP-V
+                executeVector(inst, raw)
 
             default:
                 illegal(raw)

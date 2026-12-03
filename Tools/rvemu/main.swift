@@ -10,6 +10,88 @@ if args.first == "unpack" {
     fputs(String(format: "\nunpacked in %.1fs\n", Date().timeIntervalSince(t0)), stderr)
     exit(0)
 }
+if args.first == "unxz" {
+    // rvemu unxz <file.xz> <output> [threads]: test of the app's .xz unpacker.
+    let t0 = Date()
+    do {
+        try XZ.unpack(from: args[1], to: args[2], threads: args.count > 3 ? Int(args[3])! : 4) { p in
+            fputs(String(format: "\r%.0f%%", p * 100), stderr)
+        }
+    } catch {
+        print("unxz: \(error.localizedDescription)")
+        exit(1)
+    }
+    fputs(String(format: "\nunpacked in %.1fs\n", Date().timeIntervalSince(t0)), stderr)
+    exit(0)
+}
+if args.first == "xzwrap" {
+    // rvemu xzwrap <file.xz> <prefix> [count]: write the first blocks as
+    // one-block streams, as the app hands them to the Compression framework.
+    let fd = open(args[1], O_RDONLY)
+    var st = stat()
+    _ = fstat(fd, &st)
+    let list = try XZ.blocks(fd, fileSize: UInt64(st.st_size))
+    for (n, b) in list.prefix(args.count > 3 ? Int(args[3])! : 3).enumerated() {
+        let stored = Int(b.storedSize)
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: XZ.streamHeaderSize + stored + XZ.streamTrailerSpace)
+        try XZ.readFully(fd, buf + XZ.streamHeaderSize, stored, b.fileOffset)
+        let extra = XZ.makeStream(buf, b)
+        FileManager.default.createFile(atPath: "\(args[2])\(n).xz", contents: Data(bytes: buf, count: XZ.streamHeaderSize + stored + extra))
+        buf.deallocate()
+        print("block \(n): output \(b.outputOffset) +\(b.uncompressedSize)")
+    }
+    exit(0)
+}
+if args.first == "desktoptest" {
+    // rvemu desktoptest <docs> <image.raw.xz> <screenshot.png> [seconds] [cpus]
+    // The app's path for a ready-made disk image from the OS catalog: make
+    // the machine, unpack the image into its disk, boot it and save the
+    // screen every 10 s (RVJIT=1: on the JIT engine in Chromium). Text in the
+    // file named by RVKEYFILE is typed on the virtual keyboard.
+    let docs = URL(fileURLWithPath: args[1])
+    try? FileManager.default.removeItem(at: docs)
+    try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+    if ProcessInfo.processInfo.environment["RVJIT"] == "1" {
+        VMStore.resourceDirectory = "SwiftLinux.swiftpm/Resources"
+        VMSession.remoteEngineFactory = { BrowserEngine() }
+    }
+    let store = VMStore(documents: docs)
+    let vm = store.createEmptyVM(name: "Desktop", memoryMB: 2048, diskGB: 16, display: true,
+                                 cpus: args.count > 5 ? Int(args[5])! : 4)
+    let xz = store.folder(for: vm.id).appendingPathComponent("image.raw.xz")
+    try FileManager.default.copyItem(at: URL(fileURLWithPath: args[2]), to: xz)
+    var unpacked: Bool? = nil
+    let t0 = Date()
+    store.installDiskImage(xz, to: vm.id) { ok in unpacked = ok }
+    while unpacked == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+    guard unpacked == true, let cfg = store.config(vm.id) else { print("desktoptest: unpack failed: \(store.errorMessage ?? "")"); exit(1) }
+    let disk = store.folder(for: vm.id).appendingPathComponent("disk0.img").path
+    let size = (try? FileManager.default.attributesOfItem(atPath: disk))?[.size] as? UInt64 ?? 0
+    print(String(format: "unpacked in %.1fs: disks %@, disk0 %.1f GB, xz kept: %@", Date().timeIntervalSince(t0),
+                 cfg.disks.map { $0.fileName }.description, Double(size) / 1e9,
+                 FileManager.default.fileExists(atPath: xz.path) ? "yes" : "no"))
+    store.start(vm.id)
+    let session = store.session(for: vm.id)
+    let deadline = Date().addingTimeInterval(Double(args.count > 4 ? args[4] : "900")!)
+    var lastShot = Date()
+    let keyFile = ProcessInfo.processInfo.environment["RVKEYFILE"]
+    while Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        if let f = keyFile, let s = try? String(contentsOfFile: f, encoding: .utf8) {
+            unlink(f)
+            session.displayType(s.replacingOccurrences(of: "\\n", with: "\n"))
+        }
+        if Date().timeIntervalSince(lastShot) >= 10, let fb = session.framebuffer, session.displayWidth > 0 {
+            lastShot = Date()
+            writePNG(args[3] + ".tmp", fb, session.displayWidth, session.displayHeight)
+            rename(args[3] + ".tmp", args[3])
+            print(String(format: "[%4.0fs] %@ %.0f MIPS", Date().timeIntervalSince(t0), "\(session.state)", session.mips))
+        }
+    }
+    session.powerOff()
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    exit(0)
+}
 if args.first == "apptest" {
     // End-to-end test of the app model: create the bundled VM, boot it, type a command.
     let docs = URL(fileURLWithPath: args[1])
@@ -348,6 +430,17 @@ if ProcessInfo.processInfo.environment["RVPROF"] != nil {
     }.start()
 }
 machine.start()
+if let every = ProcessInfo.processInfo.environment["RVSHOTEVERY"].flatMap(Double.init), let shot = screenshot,
+   let v = machine.vram, let d = config.display {
+    // Refresh the screenshot periodically (to watch a graphical boot).
+    Thread {
+        while true {
+            Thread.sleep(forTimeInterval: every)
+            writePNG(shot + ".tmp", v.host, d.width, d.height)
+            rename(shot + ".tmp", shot)
+        }
+    }.start()
+}
 if ProcessInfo.processInfo.environment["RVMIPS"] != nil {
     // Print the emulator speed once per second (for benchmarking).
     Thread {
@@ -373,9 +466,7 @@ let stdinThread = Thread {
     }
 }
 if inputScript.isEmpty { stdinThread.start() }
-for (t, s) in keyScript {
-    let delay = t - Date().timeIntervalSince(start)
-    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+func typeKeys(_ s: String) {
     machine.post {
         guard let kb = machine.keyboard else { return }
         for c in s.utf8 {
@@ -386,6 +477,24 @@ for (t, s) in keyScript {
             }
         }
     }
+}
+if let keyFile = ProcessInfo.processInfo.environment["RVKEYFILE"] {
+    // Type the contents of this file on the virtual keyboard whenever it appears
+    // (then delete it): drive a graphical guest by hand.
+    Thread {
+        while true {
+            Thread.sleep(forTimeInterval: 0.5)
+            if let s = try? String(contentsOfFile: keyFile, encoding: .utf8) {
+                unlink(keyFile)
+                typeKeys(s.replacingOccurrences(of: "\\n", with: "\n"))
+            }
+        }
+    }.start()
+}
+for (t, s) in keyScript {
+    let delay = t - Date().timeIntervalSince(start)
+    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+    typeKeys(s)
 }
 for (t, s) in inputScript {
     let delay = t - Date().timeIntervalSince(start)

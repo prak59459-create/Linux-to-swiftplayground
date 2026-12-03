@@ -162,6 +162,24 @@ enum RVC {
                 return iType(Int32(gather(c, wordImm)), rs1p, 2, rdp, 0x03)
             case 3: // C.LD
                 return iType(Int32(gather(c, doubleImm)), rs1p, 3, rdp, 0x03)
+            case 4: // Zcb loads and stores
+                let b6: UInt32 = bits(c, 6, 6)
+                let b5: UInt32 = bits(c, 5, 5)
+                let byteOff: UInt32 = (b5 << 1) | b6
+                let halfOff: UInt32 = b5 << 1
+                switch bits(c, 12, 10) {
+                case 0: // C.LBU
+                    return iType(Int32(byteOff), rs1p, 4, rdp, 0x03)
+                case 1: // C.LHU / C.LH
+                    return iType(Int32(halfOff), rs1p, b6 == 0 ? 5 : 1, rdp, 0x03)
+                case 2: // C.SB
+                    return sType(Int32(byteOff), rdp, rs1p, 0, 0x23)
+                case 3: // C.SH
+                    if b6 != 0 { return 0 }
+                    return sType(Int32(halfOff), rdp, rs1p, 1, 0x23)
+                default:
+                    return 0
+                }
             case 5: // C.FSD
                 return sType(Int32(gather(c, doubleImm)), rdp, rs1p, 3, 0x27)
             case 6: // C.SW
@@ -188,7 +206,11 @@ enum RVC {
                     return iType(sext(raw, 10), 2, 0, 2, 0x13)
                 } else { // C.LUI
                     let raw = gather(c, luiImm)
-                    if raw == 0 { return 0 }
+                    if raw == 0 {
+                        // C.MOP.n (Zcmop): no operation.
+                        if (rd & 1) == 1 && rd < 16 { return 0x13 }
+                        return 0
+                    }
                     let imm: UInt32 = UInt32(bitPattern: sext(raw, 18))
                     var v: UInt32 = imm & 0xFFFF_F000
                     v |= rd << 7
@@ -219,7 +241,17 @@ enum RVC {
                         switch f {
                         case 0: return rType(0x20, rdp, rs1p, 0, rs1p, 0x3B) // C.SUBW
                         case 1: return rType(0x00, rdp, rs1p, 0, rs1p, 0x3B) // C.ADDW
-                        default: return 0
+                        case 2: return rType(0x01, rdp, rs1p, 0, rs1p, 0x33) // C.MUL (Zcb)
+                        default:
+                            switch bits(c, 4, 2) { // Zcb unary operations
+                            case 0: return iType(255, rs1p, 7, rs1p, 0x13)          // C.ZEXT.B
+                            case 1: return iType(0x604, rs1p, 1, rs1p, 0x13)        // C.SEXT.B
+                            case 2: return rType(0x04, 0, rs1p, 4, rs1p, 0x3B)      // C.ZEXT.H
+                            case 3: return iType(0x605, rs1p, 1, rs1p, 0x13)        // C.SEXT.H
+                            case 4: return rType(0x04, 0, rs1p, 0, rs1p, 0x3B)      // C.ZEXT.W
+                            case 5: return iType(-1, rs1p, 4, rs1p, 0x13)           // C.NOT
+                            default: return 0
+                            }
                         }
                     }
                 }

@@ -116,7 +116,21 @@ extension Hart {
 
     func executeSystem(_ inst: UInt32, _ raw: UInt32, _ ilen: UInt64) {
         let f3 = (inst >> 12) & 7
+        if f3 == 4 {
+            // Zimop: mop.r.N / mop.rr.N write zero to rd.
+            if (inst >> 31) == 1 && (inst >> 28) & 3 == 0 && ((inst >> 22) & 0xF == 7 || (inst >> 25) & 1 == 1) {
+                x[Int((inst >> 7) & 31)] = 0
+                x[0] = 0
+                s.pointee.pc = s.pointee.pc &+ ilen
+                return
+            }
+            illegal(raw); return
+        }
         if f3 != 0 { illegal(raw); return }
+        if inst == 0x00D0_0073 || inst == 0x01D0_0073 { // Zawrs: WRS.NTO / WRS.STO
+            s.pointee.pc = s.pointee.pc &+ ilen
+            return
+        }
         let rd = (inst >> 7) & 31
         let rs1 = Int((inst >> 15) & 31)
         let f7 = inst >> 25
@@ -239,9 +253,14 @@ extension Hart {
     }
 
     var fsOff: Bool { return (s.pointee.mstatus & MStatus.FS) == 0 }
+    var vsOff: Bool { return (s.pointee.mstatus & MStatus.VS) == 0 }
 
     func setFSDirty() {
         s.pointee.mstatus |= MStatus.FS | MStatus.SD
+    }
+
+    func setVSDirty() {
+        s.pointee.mstatus |= MStatus.VS | MStatus.SD
     }
 
     public func csrRead(_ csr: UInt32) -> UInt64? {
@@ -251,6 +270,14 @@ extension Hart {
         case 0x001: if fsOff { return nil }; return st.fflags
         case 0x002: if fsOff { return nil }; return st.frm
         case 0x003: if fsOff { return nil }; return (st.frm << 5) | st.fflags
+        // Vector
+        case 0x008: if vsOff { return nil }; return st.vstart
+        case 0x009: if vsOff { return nil }; return st.vxsat
+        case 0x00A: if vsOff { return nil }; return st.vxrm
+        case 0x00F: if vsOff { return nil }; return (st.vxrm << 1) | st.vxsat
+        case 0xC20: if vsOff { return nil }; return st.vl
+        case 0xC21: if vsOff { return nil }; return st.vtype
+        case 0xC22: if vsOff { return nil }; return UInt64(Hart.vlenb)
         // Counters
         case 0xC00, 0xC02:
             if !counterAllowed(csr & 0x1F) { return nil }
@@ -283,9 +310,7 @@ extension Hart {
         case 0xF14: return st.mhartid
         // Machine trap setup
         case 0x300:
-            var v = st.mstatus
-            if (v & MStatus.FS) == MStatus.FS { v |= MStatus.SD } else { v &= ~MStatus.SD }
-            return v
+            return MStatus.withSD(st.mstatus)
         case 0x301: return st.misa
         case 0x302: return st.medeleg
         case 0x303: return st.mideleg
@@ -327,7 +352,19 @@ extension Hart {
         case 0x003:
             if fsOff { return false }
             s.pointee.fflags = v & 0x1F; s.pointee.frm = (v >> 5) & 7; setFSDirty()
-        case 0xC00...0xC1F:
+        case 0x008:
+            if vsOff { return false }
+            s.pointee.vstart = v & UInt64(Hart.vlenb * 8 - 1); setVSDirty()
+        case 0x009:
+            if vsOff { return false }
+            s.pointee.vxsat = v & 1; setVSDirty()
+        case 0x00A:
+            if vsOff { return false }
+            s.pointee.vxrm = v & 3; setVSDirty()
+        case 0x00F:
+            if vsOff { return false }
+            s.pointee.vxsat = v & 1; s.pointee.vxrm = (v >> 1) & 3; setVSDirty()
+        case 0xC00...0xC1F, 0xC20...0xC22:
             return false
         case 0x100:
             let mask = MStatus.sstatusWritable
@@ -403,7 +440,7 @@ extension Hart {
         var nv = (s.pointee.mstatus & ~mask) | (v & mask)
         // MPP: 2 is reserved -> keep U
         if ((nv & MStatus.MPP) >> MStatus.mppShift) == 2 { nv &= ~MStatus.MPP }
-        if (nv & MStatus.FS) == MStatus.FS { nv |= MStatus.SD } else { nv &= ~MStatus.SD }
+        nv = MStatus.withSD(nv)
         let xlMask: UInt64 = MStatus.UXL | MStatus.SXL
         let xl64: UInt64 = 0xA_0000_0000   // UXL = SXL = 2 (64-bit)
         nv = (nv & ~xlMask) | xl64

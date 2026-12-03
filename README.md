@@ -39,9 +39,11 @@ GUI デスクトップを動かしたりできます。
   （GRUB のグラフィカルメニュー → インストーラの言語選択画面まで）が無改造で起動することを確認しています。
   さらに Alpine の ISO から仮想ディスクへインストール（`setup-alpine`／`setup-disk -m sys`）し、
   ISO を外して再起動すると、インストールされた GRUB 2.14 → Alpine の LTS カーネルで起動することも確認済みです。
-- **好きな OS を入れる**: アプリ内から Alpine / Debian / Ubuntu / openSUSE の公式インストーラ ISO を
+- **好きな OS を入れる**: アプリ内から Alpine / Debian / Ubuntu / Xubuntu / openSUSE の公式インストーラ ISO を
   ダウンロードして仮想ディスクにインストールできます。ファイルアプリから ISO やディスクイメージを
   読み込むこともできます（RISC-V 64bit / UEFI 起動対応のもの）。
+- **軽量デスクトップをすぐ使う**: openSUSE の RISC-V 版のインストール済みイメージ（IceWM・Xfce・LXQt・
+  Enlightenment）をダウンロードするだけで、GUI デスクトップの仮想マシンができます（下の「デスクトップ OS」）。
 - **永続ディスク**: 仮想ディスクはアプリ内に保存され、再起動後も残ります（スパースファイル）。
 - **ネットワーク**: ユーザーモード NAT（DHCP・DNS・TCP・UDP・ping）。`apk add` や `curl` が使えます。
   iPad 側のポートをゲストへ転送することもできます（例: iPad:2222 → ゲスト:22）。
@@ -165,6 +167,35 @@ setup-desktop && startx        # X11 デスクトップ（画面を有効にし�
 resize-rootfs                  # 仮想ディスクを大きくしたあとにルートを拡張
 ```
 
+### デスクトップ OS（Xubuntu と、Lubuntu / Puppy Linux の代わり）
+
+**Xubuntu 26.04 LTS**（Xfce デスクトップ）は公式の RISC-V 版 minimal ISO をそのまま使えます。
+＋ →「OSをダウンロードしてインストール」→「Xubuntu 26.04 LTS」を選ぶと、約 3.1 GB の ISO と空のディスク
+（24 GB、スパース）が用意され、起動するとライブのデスクトップが出ます。デスクトップの「Install Xubuntu」で
+ディスクへインストールしてください。重いのでメモリ 3 GB 以上・CPU 4 コアがおすすめです。
+Ubuntu Server 26.04 / 24.04 LTS をインストールしてから `sudo apt install xubuntu-desktop-minimal` で
+Xfce を追加することもできます。
+
+Lubuntu・Puppy Linux には RISC-V 版がないので、同じデスクトップを使える openSUSE Tumbleweed の
+RISC-V 版イメージ（公式、UEFI 起動、インストール済み）もカタログに入れています。
+
+| カタログの名前 | デスクトップ | ダウンロード / 展開後 |
+|---|---|---|
+| openSUSE IceWM デスクトップ (最軽量) | IceWM（いちばん軽い。Puppy Linux の代わりに） | 約 1.8 GB / 約 5.6 GB |
+| openSUSE Xfce デスクトップ | Xfce（Xubuntu と同じ） | 約 2.0 GB / 約 6.4 GB |
+| openSUSE LXQt デスクトップ | LXQt（Lubuntu と同じ） | 約 1.9 GB / 約 5.8 GB |
+| openSUSE Enlightenment デスクトップ | Enlightenment (E20) | 約 2.2 GB / 約 6.3 GB |
+
+1. ＋ →「OSをダウンロードしてインストール」で上のどれかを選んで「作成」。ダウンロードした `.raw.xz` を
+   仮想マシンのディスクに展開します（インストール作業は不要。空き部分は容量を使いません）。
+2. 起動すると自作 UEFI → GRUB → Linux の順に起動し、画面にログイン画面が出ます。
+   初回はディスクの拡張などで数分かかります。
+3. ユーザー名 `root`、パスワード `linux` でログインします（ログインしたら `passwd` で変更してください）。
+
+Ubuntu は 25.10 から RISC-V 版のプログラムが RVA23 プロファイル（ベクトル命令 RVV 1.0 など）向けに
+作られています。この CPU はそれらの命令（下の「しくみ」）を実装しているので、Ubuntu 25.10 / 26.04 や
+Xubuntu 26.04 もそのまま動きます。
+
 ### 他のディストリをインストールする
 
 1. ＋ →「OSをダウンロードしてインストール」で OS を選ぶ（空のディスク＋インストーラ ISO が用意されます）。
@@ -175,7 +206,12 @@ resize-rootfs                  # 仮想ディスクを大きくしたあとに�
 
 ## しくみ（技術メモ）
 
-- **CPU** (`Core/CPU`): RV64IMAFDC + Zicsr/Zifencei/Zicntr/Zihintpause/Zba/Zbb/Zbc/Zbs/Zicond/Zicboz/Sstc。
+- **CPU** (`Core/CPU`): RV64IMAFDCV + Zicsr/Zifencei/Zicntr/Zihintpause/Zihintntl/Zba/Zbb/Zbc/Zbs/Zicond/Zicboz/
+  Zfa/Zfhmin/Zcb/Zimop/Zcmop/Zawrs/Zkt/Sstc と、ベクトル拡張 V（RVV 1.0、VLEN=128、ELEN=64）+ Zvbb/Zvkb/Zvkt/Zvfhmin。
+  RVA23 プロファイル向けにビルドされた Ubuntu 25.10 以降のプログラムが使う命令をそろえてあります
+  （ベクトル命令はインタプリタで実行し、レジスタ状態は Linux の VS ビットの仕組みでプロセスごとに保存されます）。
+  ベクトル・浮動小数点の命令はランダムに作った 5,000 件以上のテストで QEMU と結果（レジスタ・メモリ・例外フラグ）が
+  一致することを確かめています。
   M/S/U の 3 モード、Sv39/Sv48 のページング（ハードウェア A/D 更新）、ソフトウェア TLB。
   圧縮命令は 64Ki エントリの展開表で 32bit 命令に変換して実行します。浮動小数点は IEEE 754 の
   丸めモードと例外フラグを誤差なし変換（TwoSum / FMA）で再現しています。
