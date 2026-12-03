@@ -79,7 +79,10 @@ public final class SBI {
             // other cannot deadlock.
             hart.serviceRemote()
             spins += 1
-            if spins > 64 { usleep(50) } else { sched_yield() }
+            if let y = Machine.smpYield {
+                // Harts on other workers: let them run (see WorkerSMP).
+                y()
+            } else if spins > 64 { usleep(50) } else { sched_yield() }
         }
     }
 

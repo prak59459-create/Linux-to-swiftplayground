@@ -36,6 +36,15 @@ func hostNetTx(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 @_extern(wasm, module: "env", name: "host_event")
 func hostEvent(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 
+/// Several workers: wake the worker of hart `hart` (interrupt, IPI, start).
+@_extern(wasm, module: "env", name: "host_wake")
+func hostWake(_ hart: Int32)
+
+/// Several workers: release the global lock for a moment so that other
+/// workers can run Swift code (see WorkerSMP), then take it again.
+@_extern(wasm, module: "env", name: "host_yield")
+func hostYield()
+
 struct BootEvent: Encodable {
     var t = "boot"
     var titles: [String]
@@ -70,6 +79,16 @@ nonisolated(unsafe) var machine: Machine?
 /// The hart whose translated code runs (TLB fills, see `jit_tlb`).
 nonisolated(unsafe) var jitHart: Hart?
 
+/// The hart of the worker running now: with several workers, the one holding
+/// the global lock (WorkerSMP.currentHart).
+@inline(__always) func currentHart() -> Hart? {
+    if WorkerSMP.control != nil, let m = machine {
+        let i = WorkerSMP.currentHart
+        return i < m.harts.count ? m.harts[i] : nil
+    }
+    return jitHart
+}
+
 struct Drive: Decodable {
     var path: String
     var readOnly: Bool?
@@ -98,6 +117,10 @@ struct EngineConfig: Decodable {
     var jitLoops: Int?
     var jitDebug: [Int]?
     var jitAsync: Bool?
+    /// Harts (more than one needs a shared memory: several workers).
+    var cpus: Int?
+    /// The memory is a shared WebAssembly memory (crossOriginIsolated pages).
+    var sharedMemory: Bool?
 }
 
 // MARK: - Exports
@@ -122,7 +145,11 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
     }
     var mc = MachineConfig()
     mc.memoryMB = cfg.memoryMB ?? 512
-    mc.cpus = 1
+    let shared = cfg.sharedMemory ?? false
+    WorkerSMP.sharedMemory = shared
+    // Several harts need a shared memory (one worker per hart). At most 7:
+    // Bus.codeFlags has a bit per hart besides the JIT bit.
+    mc.cpus = shared ? max(1, min(7, cfg.cpus ?? 1)) : 1
     mc.network = false
     if cfg.net ?? false {
         let b = FrameBridge()
@@ -166,24 +193,42 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
             let text = Array("\r\n[SwiftLinux] \(note)\r\n".utf8)
             text.withUnsafeBufferPointer { hostConsole($0.baseAddress!, Int32($0.count)) }
         }
-        if let t = cfg.jitThreshold, t > 0 { m.hart.jitThreshold = UInt32(min(t, 1 << 20)) }
-        if let hp = cfg.jitHelper { m.hart.jitHelper = hp }
-        if let sp = cfg.jitSidePaths { m.hart.jitSidePaths = sp }
-        if let f = cfg.jitFollow { m.hart.jitFollow = f }
-        if let f = cfg.jitFloat { m.hart.jitFloat = f }
-        if let f = cfg.jitLoops { m.hart.jitInnerLoops = f }
-        if let f = cfg.jitDebug { m.hart.jitDebug = f }
-        if cfg.jitAsync ?? false {
-            m.hart.jitInstallAsync = { p, n, c, token in
-                jitInstallAsyncImport(p, Int32(n), Int32(c), Int32(bitPattern: token)) != 0
+        for h in m.harts {
+            if let t = cfg.jitThreshold, t > 0 { h.jitThreshold = UInt32(min(t, 1 << 20)) }
+            if let hp = cfg.jitHelper { h.jitHelper = hp }
+            if let sp = cfg.jitSidePaths { h.jitSidePaths = sp }
+            if let f = cfg.jitFollow { h.jitFollow = f }
+            if let f = cfg.jitFloat { h.jitFloat = f }
+            if let f = cfg.jitLoops { h.jitInnerLoops = f }
+            if let f = cfg.jitDebug { h.jitDebug = f }
+            // (Each worker compiles into its own function table: the imports
+            // reach the JavaScript of the worker that runs the hart.)
+            if cfg.jitAsync ?? false {
+                h.jitInstallAsync = { p, n, c, token in
+                    jitInstallAsyncImport(p, Int32(n), Int32(c), Int32(bitPattern: token)) != 0
+                }
+            }
+            if cfg.jit ?? true {
+                h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
             }
         }
         #if JITPROFILE
         Hart.stepLog = { s in log(s) }
         #endif
-        if cfg.jit ?? true {
-            m.hart.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
-            jitHart = m.hart
+        if cfg.jit ?? true { jitHart = m.hart }
+        if m.harts.count > 1 {
+            // One worker per hart (see WorkerSMP and the exports below).
+            let c = UnsafeMutableRawPointer.allocate(byteCount: WorkerSMP.controlSize, alignment: 64)
+            memset(c, 0, WorkerSMP.controlSize)
+            WorkerSMP.control = c.assumingMemoryBound(to: Int32.self)
+            for h in m.harts {
+                let i = Int32(h.index)
+                h.waiter.onWake = { hostWake(i) }
+            }
+            Machine.smpYield = { hostYield() }
+            // Disks and the network are reached from the boot hart's worker only.
+            VirtioMMIO.deferIO = { WorkerSMP.currentHart != 0 }
+            VirtioMMIO.onDeferred = { hostWake(0) }
         }
         machine = m
         return 0
@@ -205,6 +250,40 @@ public func engineRun(_ budget: Int32) -> Int32 {
     }
 }
 
+/// Number of harts (one worker each).
+@_expose(wasm, "engine_cpus")
+public func engineCpus() -> Int32 {
+    return Int32(machine?.harts.count ?? 1)
+}
+
+/// Several workers: address of the control block (see WorkerSMP), or 0.
+@_expose(wasm, "engine_smp_ctl")
+public func engineSmpCtl() -> UnsafeMutableRawPointer? {
+    return WorkerSMP.control.map { UnsafeMutableRawPointer($0) }
+}
+
+/// Run hart `hart` (1...cpus-1) on its own worker, like engine_run.
+@_expose(wasm, "engine_run_hart")
+public func engineRunHart(_ hart: Int32, _ budget: Int32) -> Int32 {
+    guard let m = machine else { return -1 }
+    return m.runHartSlice(Int(hart), maxInstructions: Int(budget))
+}
+
+/// Instructions executed by hart `hart`.
+@_expose(wasm, "engine_hart_instructions")
+public func engineHartInstructions(_ hart: Int32) -> Double {
+    guard let m = machine, hart >= 0, Int(hart) < m.harts.count else { return 0 }
+    return Double(m.harts[Int(hart)].executed)
+}
+
+/// Pause (1) or resume (0) the harts on the other workers.
+@_expose(wasm, "engine_set_paused")
+public func engineSetPaused(_ paused: Int32) {
+    guard let m = machine else { return }
+    m.smpPaused = paused != 0
+    if paused == 0 { for h in m.harts.dropFirst() { h.waiter.wake() } }
+}
+
 /// An Ethernet frame for the guest.
 @_expose(wasm, "engine_net_rx")
 public func engineNetRx(_ bytes: UnsafePointer<UInt8>, _ count: Int32) {
@@ -221,26 +300,26 @@ public func jitTLB(_ va: UInt64, _ write: Int32) -> UInt32 {
         return 1
     }
     #endif
-    guard let h = jitHart else { return 0 }
+    guard let h = currentHart() else { return 0 }
     return UInt32(truncatingIfNeeded: h.jitTLBFill(va, write: write != 0))
 }
 
 /// A module started with jit_install_async is installed (base 0 = failed).
 @_expose(wasm, "engine_jit_done")
 public func engineJitDone(_ token: Int32, _ base: Int32) {
-    jitHart?.jitCompiled(token: UInt32(bitPattern: token), base: UInt32(bitPattern: base))
+    currentHart()?.jitCompiled(token: UInt32(bitPattern: token), base: UInt32(bitPattern: base))
 }
 
 /// Translated code runs an instruction it does not translate (see Hart.jitStep).
 @_expose(wasm, "jit_step")
 public func jitStepExport(_ pc: UInt64, _ raw: Int32) -> Int32 {
-    guard let h = jitHart else { return 1 }
+    guard let h = currentHart() else { return 1 }
     return h.jitStep(pc, UInt32(bitPattern: raw))
 }
 
 @_expose(wasm, "jit_fp")
 public func jitFPExport(_ pc: UInt64, _ raw: Int32) -> Int32 {
-    guard let h = jitHart else { return 1 }
+    guard let h = currentHart() else { return 1 }
     return h.jitFP(pc, UInt32(bitPattern: raw))
 }
 
@@ -324,9 +403,10 @@ public func engineExitProfile() {
 @_expose(wasm, "engine_miss_profile")
 public func engineMissProfile() {
     var out = "[untranslated targets]\n"
+    if let h = machine?.hart { out += "  " + h.jitSlotCounts() + "\n" }
     for (pc, n) in Hart.missProfile.sorted(by: { $0.value > $1.value }).prefix(25) {
         var info = ""
-        if let h = machine?.hart, let j = h.jitTableInfo(pc) { info = j }
+        if let h = machine?.hart, let j = h.jitTableInfo(pc) { info = j } else if let j = Hart.missInfo[pc] { info = "at miss: " + j }
         out += String(format: "  %16llx %8d %@\n", pc, n, info)
     }
     log(out)

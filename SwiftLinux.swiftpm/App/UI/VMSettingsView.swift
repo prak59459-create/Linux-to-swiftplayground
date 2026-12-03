@@ -104,12 +104,11 @@ struct VMSettingsView: View {
                     Text(k.label).tag(k)
                 }
             }
+            Stepper("CPU: \(vm.cpuCount) コア", value: cpuBinding, in: 1...VMConfig.maxCPUs)
             if vm.usesJIT(available: VMSession.remoteEngineFactory != nil) {
-                Text("JIT: 命令をWebKitでネイティブコードに変換して実行します（最速）。CPUは1コアになり、iPadとのファイル共有は使えません。メモリは最大 2016 MB です（それより多い設定でも 2016 MB で起動します）。")
+                Text("JIT: 命令をWebKitでネイティブコードに変換して実行します（最速）。CPUごとに1つのワーカーで並列に動きます（最大7コア）。iPadとのファイル共有は使えません。メモリは最大 2016 MB です（それより多い設定でも 2016 MB で起動します）。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
-            } else {
-                Stepper("CPU: \(vm.cpuCount) コア", value: cpuBinding, in: 1...VMConfig.maxCPUs)
             }
             if store.session(for: vmID).isRunning {
                 Text("変更は次回の起動から有効になります。")

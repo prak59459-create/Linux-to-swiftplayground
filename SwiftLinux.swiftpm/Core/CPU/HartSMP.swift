@@ -62,6 +62,7 @@ extension Hart {
         HostAtomic.or64(asyncPtr, bits)
         let ticket = HostAtomic.add64(reqSeqPtr, 1)
         s.pointee.breakBatch = true
+        jitCtx.pointee.stop = 1
         waiter.wake()
         return ticket
     }
@@ -75,6 +76,7 @@ extension Hart {
     public func sendIPI() {
         HostAtomic.or64(ipiPtr, IRQ.SSIP)
         s.pointee.breakBatch = true
+        jitCtx.pointee.stop = 1
         waiter.wake()
     }
 
@@ -85,7 +87,7 @@ extension Hart {
         if nv != old {
             s.pointee.hwipExt = nv
             s.pointee.breakBatch = true
-            if level { waiter.wake() }
+            if level { jitCtx.pointee.stop = 1; waiter.wake() }
         }
     }
 

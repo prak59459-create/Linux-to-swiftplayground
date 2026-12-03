@@ -136,7 +136,7 @@ if args.first == "engineserver" {
     let wasmPath = args[3]
     let files = EngineFileServer(roots: Array(args.dropFirst(4)))
     let filesLock = NSLock()
-    guard let server = HTTPServer(port: UInt16(args[1])!, handler: { path, query, body in
+    guard let server = LoopbackHTTPServer(port: UInt16(args[1])!, handler: { path, query, body in
         if path.hasPrefix("/fs/") {
             filesLock.lock()
             defer { filesLock.unlock() }

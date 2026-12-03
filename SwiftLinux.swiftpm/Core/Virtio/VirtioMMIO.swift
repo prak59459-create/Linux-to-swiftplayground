@@ -207,6 +207,32 @@ public final class VirtioMMIO: MMIODevice {
         backend.reset()
     }
 
+    /// Set by hosts where device I/O must run on the boot hart (the multi-core
+    /// WebAssembly engine, whose other workers cannot reach the files): true
+    /// when the hart running now must leave queue notifications to it.
+    nonisolated(unsafe) public static var deferIO: (() -> Bool)? = nil
+    /// Called when a notification was deferred (wakes the boot hart).
+    nonisolated(unsafe) public static var onDeferred: (() -> Void)? = nil
+    private var deferredQueues: UInt64 = 0
+
+    /// Boot hart: run the queue notifications deferred by other harts.
+    public func runDeferred() {
+        if deferredQueues == 0 { return }
+        let q = deferredQueues
+        deferredQueues = 0
+        guard isDriverOK else { return }
+        for i in 0..<queues.count where (q >> UInt64(i)) & 1 != 0 { backend.queueNotify(i) }
+    }
+
+    private func notify(_ idx: Int) {
+        if let d = VirtioMMIO.deferIO, d() {
+            deferredQueues |= 1 << UInt64(idx)
+            VirtioMMIO.onDeferred?()
+        } else {
+            backend.queueNotify(idx)
+        }
+    }
+
     /// Signal used-buffer notification.
     public func notifyUsed(_ q: Int) {
         if q < queues.count && (queues[q].availFlags & 1) != 0 && interruptStatus == 0 {
@@ -274,7 +300,7 @@ public final class VirtioMMIO: MMIODevice {
             }
         case 0x050:
             let idx = Int(v & 0xFFFF)
-            if idx < queues.count && isDriverOK { backend.queueNotify(idx) }
+            if idx < queues.count && isDriverOK { notify(idx) }
         case 0x064:
             interruptStatus &= ~v
             if interruptStatus == 0 { irq?(false) }
@@ -287,7 +313,7 @@ public final class VirtioMMIO: MMIODevice {
                 if isDriverOK && !wasOK {
                     backend.driverOK()
                     // Process anything queued before DRIVER_OK.
-                    for i in 0..<queues.count where queues[i].hasAvailable { backend.queueNotify(i) }
+                    for i in 0..<queues.count where queues[i].hasAvailable { notify(i) }
                 }
             }
         case 0x080: q.map { $0.descAddr = ($0.descAddr & 0xFFFF_FFFF_0000_0000) | UInt64(v) }

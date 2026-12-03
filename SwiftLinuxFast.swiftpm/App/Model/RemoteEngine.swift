@@ -24,6 +24,9 @@ struct RemoteEngineConfig: Encodable {
     var net: Bool
     var display: [Int]?
     var jitThreshold: Int?
+    /// CPUs (harts), one web worker each; a page that is not cross-origin
+    /// isolated runs one.
+    var cpus: Int?
 }
 
 enum RemoteEngineState: Equatable {

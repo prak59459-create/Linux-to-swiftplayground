@@ -194,6 +194,9 @@ public final class Bus {
 
     /// codeFlags bit of pages with translated code (Hart.jitBit).
     static let jitBit: UInt8 = 0x80
+    /// Several harts: a hart marked a host page as holding translated code;
+    /// the other harts must drop their write-TLB entries for it.
+    public var peerPurge: ((Hart, UnsafeMutableRawPointer) -> Void)?
     /// A device overwrote a page with translated code: jump caches must be
     /// cleared before translated code runs again.
     public var jitCodeDirty = false

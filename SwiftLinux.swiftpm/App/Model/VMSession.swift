@@ -227,6 +227,7 @@ final class VMSession: ObservableObject {
                                         RemoteEngineConfig.Drive(path: path($0.fileName), readOnly: $0.readOnly || $0.isCDROM, cdrom: $0.isCDROM)
                                     },
                                     nvram: path("nvram.bin"), net: config.network)
+        rc.cpus = config.cpuCount
         switch config.boot {
         case .uefi:
             break

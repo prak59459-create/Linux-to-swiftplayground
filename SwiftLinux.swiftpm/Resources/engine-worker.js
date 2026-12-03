@@ -8,6 +8,13 @@
 //
 // Files (disks, kernels, NVRAM) are read and written with synchronous
 // requests to fs/... URLs that the app serves.
+//
+// Several CPUs: on a cross-origin isolated page the engine's memory is a
+// shared WebAssembly memory and every further hart runs on its own worker
+// (started by the page, role "secondary"), all instances of the same module.
+// Only one worker at a time runs the emulator's Swift code: a lock in the
+// shared memory (the GIL, see WorkerSMP in JIT.swift) that the translated
+// code releases while it runs, so guest code runs on all harts in parallel.
 'use strict';
 
 (function () {
@@ -22,6 +29,59 @@ let jitBlocks = 0, jitBytes = 0, tableFree = 0, tableNext = 0;
 let lastStats = 0;
 let display = null;     // { w, h, shadow: Uint32Array, busy, interval, timer, sent }
 let bodyMode = 'post';  // how writes reach the app: 'post' (binary body) or 'query'
+
+// Several workers (see above).
+let multi = false;      // the GIL is in use
+let hartId = 0;         // the hart this worker runs (0: the boot hart, this worker drives the machine)
+let I32 = null;         // the shared memory as Int32Array
+let F64 = null;
+let gil = 0;            // index of the lock word in I32 (+1: the hart holding it)
+let wakeAt = 0;         // index of this worker's wake counter in I32
+let clockAt = 0;        // index in F64 of the last time handed out (one clock for all harts)
+let jitW = null;        // the dispatcher's exports: w_tlb, w_step, w_fp take the GIL
+let lastSeen = 0;       // wake counter before the last run
+let idleGen = 0;
+let compiling = 0;      // modules being compiled in the background
+const STACK = 2 << 20;  // the Swift stack of each further hart
+
+/// Take the GIL (spin a little, then sleep on the lock word).
+function lock() {
+  if (!multi) return;
+  let c = Atomics.compareExchange(I32, gil, 0, 1);
+  if (c !== 0) {
+    for (let i = 0; i < 20000 && c !== 0; i++) {
+      if (Atomics.load(I32, gil) === 0) c = Atomics.compareExchange(I32, gil, 0, 1);
+    }
+    if (c !== 0) {
+      if (c !== 2) c = Atomics.exchange(I32, gil, 2);
+      while (c !== 0) {
+        Atomics.wait(I32, gil, 2);
+        c = Atomics.exchange(I32, gil, 2);
+      }
+    }
+  }
+  Atomics.store(I32, gil + 1, hartId);
+}
+
+function unlock() {
+  if (!multi) return;
+  if (Atomics.sub(I32, gil, 1) !== 1) {
+    Atomics.store(I32, gil, 0);
+    Atomics.notify(I32, gil, 1);
+  }
+}
+
+/// Run fn holding the GIL.
+function locked(fn) {
+  lock();
+  try { return fn(); } finally { unlock(); }
+}
+
+function wakeHart(h) {
+  const i = gil + 16 * (h + 1);
+  Atomics.add(I32, i, 1);
+  Atomics.notify(I32, i);
+}
 
 function post(m) {
   if (inWorker) self.postMessage(m); else self.__engineToPage(m);
@@ -92,13 +152,13 @@ function probe() {
 
 const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, NOENT: 44, NOSYS: 52 };
 const fds = new Map();   // fd -> { h, pos, size }
-let nextFD = 4;
+let nextFD = 4;   // (each worker numbers its files apart: see startSecondary)
 
 const u8 = () => new Uint8Array(mem.buffer);
 let dvCache = null;
 // One DataView for the memory (a new one is made only after the memory grew).
 const dv = () => (dvCache && dvCache.buffer === mem.buffer) ? dvCache : (dvCache = new DataView(mem.buffer));
-const str = (p, n) => new TextDecoder().decode(new Uint8Array(mem.buffer, p, n));
+const str = (p, n) => new TextDecoder().decode(new Uint8Array(mem.buffer, p, n).slice());
 
 function iovs(ptr, count) {
   const d = dv();
@@ -223,7 +283,12 @@ const wasi = {
   clock_res_get(id, p) { dv().setBigUint64(p, 1000n, true); return E.SUCCESS; },
   clock_time_get(id, precision, p) {
     // Called very often (the emulator's clock): no BigInt.
-    const ms = id === 0 ? performance.timeOrigin + performance.now() : performance.now();
+    let ms = performance.timeOrigin + performance.now();
+    if (multi) {
+      // All harts see one clock that never goes back (the workers' clocks
+      // may differ a little). Swift code calls this holding the GIL.
+      if (ms < F64[clockAt]) ms = F64[clockAt]; else F64[clockAt] = ms;
+    }
     const ns = Math.round(ms * 1e6), hi = Math.floor(ns / 4294967296), d = dv();
     d.setUint32(p, ns - hi * 4294967296, true);
     d.setUint32(p + 4, hi, true);
@@ -422,68 +487,86 @@ const env = {
     if (netOut.length >= 64) flushOutput();
   },
   jit_install_async(p, n, count, token) {
-    // Compile in the background; the emulator keeps interpreting meanwhile.
+    // Compile in the background; the emulator keeps interpreting meanwhile
+    // (and returns to the event loop sooner, where the module arrives).
     const bytes = new Uint8Array(mem.buffer, p, n).slice();
+    compiling++;
     WebAssembly.compile(bytes).then((m) => {
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
-      if (tableFree < count) {
-        const grow = Math.max(1024, count);
-        tableNext = table.grow(grow);
-        tableFree = grow;
-      }
-      const base = tableNext;
-      for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
-      tableNext += count;
-      tableFree -= count;
-      jitBlocks += count;
-      jitBytes += n;
-      ex.engine_jit_done(token, base);
+      compiling--;
+      let base = 0;
+      try { base = installModule(m, n, count); } catch (e) { log('jit: ' + e); }
+      locked(() => ex.engine_jit_done(token, base));
     }, (e) => {
+      compiling--;
       log('jit: ' + e);
-      ex.engine_jit_done(token, 0);
+      locked(() => ex.engine_jit_done(token, 0));
     });
     return 1;
   },
   jit_install(p, n, count) {
     try {
-      const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
-      if (tableFree < count) {
-        const grow = Math.max(1024, count);
-        tableNext = table.grow(grow);
-        tableFree = grow;
-      }
-      const base = tableNext;
-      for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
-      tableNext += count;
-      tableFree -= count;
-      jitBlocks += count;
-      jitBytes += n;
-      return base;
+      return installModule(new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice()), n, count);
     } catch (e) {
       log('jit: ' + e);
       return 0;
     }
   },
-
+  host_wake(h) { if (multi) wakeHart(h); },
+  host_yield() {
+    // Let the other workers run Swift code for a moment.
+    if (!multi) return;
+    unlock();
+    Atomics.wait(I32, wakeAt, Atomics.load(I32, wakeAt), 0.05);
+    lock();
+  },
 };
 
+/// Add the functions f0... of a compiled module to the function table;
+/// returns the index of the first.
+function installModule(m, n, count) {
+  // Translated code runs without the GIL: with several workers it calls the
+  // emulator through the dispatcher's wrappers, which take it (the
+  // dispatcher is the first module and gets the plain exports).
+  const w = jitW || ex;
+  const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: jitW ? w.w_tlb : ex.jit_tlb, jit_step: jitW ? w.w_step : ex.jit_step, jit_fp: jitW ? w.w_fp : ex.jit_fp } });
+  if (multi && !jitW && inst.exports.w_tlb) jitW = inst.exports;
+  if (tableFree < count) {
+    const grow = Math.max(1024, count);
+    tableNext = table.grow(grow);
+    tableFree = grow;
+  }
+  const base = tableNext;
+  for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+  tableNext += count;
+  tableFree -= count;
+  jitBlocks += count;
+  jitBytes += n;
+  return base;
+}
+
 function withBytes(bytes, fn) {
-  const p = ex.engine_alloc(bytes.length) >>> 0;
-  u8().set(bytes, p);
-  fn(p, bytes.length);
-  ex.engine_free(p);
+  lock();
+  try {
+    const p = ex.engine_alloc(bytes.length) >>> 0;
+    u8().set(bytes, p);
+    fn(p, bytes.length);
+    ex.engine_free(p);
+  } finally {
+    unlock();
+  }
 }
 
 // ---------------------------------------------------------------- run loop
 
 const yieldChannel = new MessageChannel();
-yieldChannel.port1.onmessage = () => { scheduled = false; loop(); };
+yieldChannel.port1.onmessage = () => { scheduled = false; if (hartId === 0) loop(); else hartLoop(); };
 
 function schedule(delay) {
   if (!running || paused) return;
   if (timer) { clearTimeout(timer); timer = 0; }
-  if (delay > 0) {
+  if (delay > 0 && multi) {
+    idleWait(delay);
+  } else if (delay > 0) {
     timer = setTimeout(() => { timer = 0; loop(); }, delay);
   } else if (!scheduled) {
     scheduled = true;
@@ -491,8 +574,24 @@ function schedule(delay) {
   }
 }
 
+/// Several workers: the boot hart idles until the time is up or another
+/// worker wakes it (host_wake: an interrupt, or disk requests of other harts).
+function idleWait(ms) {
+  const gen = ++idleGen;
+  if (typeof Atomics.waitAsync === 'function') {
+    const w = Atomics.waitAsync(I32, wakeAt, lastSeen, ms);
+    if (!w.async) { schedule(0); return; }
+    w.value.then(() => { if (gen === idleGen && !scheduled) loop(); });
+  } else {
+    // Block a little (host_wake ends it at once), then let messages in.
+    Atomics.wait(I32, wakeAt, lastSeen, Math.min(ms, 8));
+    schedule(0);
+  }
+}
+
 /// Input arrived: run now instead of waiting for the idle timer.
 function wake() {
+  if (multi) { wakeHart(0); return; }
   if (timer) { clearTimeout(timer); timer = 0; schedule(0); }
 }
 
@@ -505,24 +604,64 @@ function stopped(reason) {
 }
 
 function loop() {
+  idleGen++;
   if (!running || paused) return;
   const t0 = performance.now();
   for (;;) {
     let r;
+    if (multi) lastSeen = Atomics.load(I32, wakeAt);
+    lock();
     try {
       r = ex.engine_run(1000000);
     } catch (e) {
+      unlock();
       stopped('engine stopped: ' + e + '\n' + (e.stack || ''));
       return;
     }
     const now = performance.now();
     if (now - lastStats > 1000) {
       lastStats = now;
-      post({ t: 'stats', mips: ex.engine_mips(), blocks: jitBlocks, kb: Math.round(jitBytes / 1024), status: ex.engine_status() });
+      const per = [];
+      const locks = [];
+      if (multi) {
+        for (let k = 0, n = ex.engine_cpus(); k < n; k++) {
+          per.push(ex.engine_hart_instructions(k));
+          // Times the translated code of hart k took the GIL: all, after spinning, after sleeping.
+          const at = gil + 16 * (k + 1);
+          locks.push([I32[at + 1], I32[at + 2], I32[at + 3], I32[at + 4], I32[at + 5], I32[at + 6], I32[at + 7]]);
+        }
+      }
+      post({ t: 'stats', mips: ex.engine_mips(), blocks: jitBlocks, kb: Math.round(jitBytes / 1024), status: ex.engine_status(), cpus: multi ? per.length : 1, harts: per, locks });
     }
+    unlock();
     if (r < 0) { stopped(); return; }
     if (r > 0) { flushOutput(); schedule(r); return; }
-    if (now - t0 > 12) { flushOutput(); schedule(0); return; }
+    if (now - t0 > (compiling ? 1 : 12)) { flushOutput(); schedule(0); return; }
+  }
+}
+
+/// The run loop of a further hart (role "secondary").
+function hartLoop() {
+  if (!running) return;
+  const t0 = performance.now();
+  for (;;) {
+    const seen = Atomics.load(I32, wakeAt);
+    lock();
+    let r;
+    try {
+      r = ex.engine_run_hart(hartId, 1000000);
+    } catch (e) {
+      unlock();
+      running = false;
+      log('hart ' + hartId + ' stopped: ' + e + '\n' + (e.stack || ''));
+      return;
+    }
+    unlock();
+    if (r < 0) { running = false; return; }
+    // Nothing to do: sleep until woken (an interrupt, IPI or start) or the time is up.
+    if (r > 0) Atomics.wait(I32, wakeAt, seen, Math.min(r, 20));
+    // Return to the event loop now and then: compiled modules arrive there.
+    if (performance.now() - t0 > (compiling ? 1 : 10)) { schedule(0); return; }
   }
 }
 
@@ -533,7 +672,7 @@ function displayTick() {
   d.timer = 0;
   if (!running) return;
   if (d.busy || paused) { scheduleDisplay(); return; }
-  const p = ex.engine_fb() >>> 0;
+  const p = locked(() => ex.engine_fb()) >>> 0;
   if (!p) { scheduleDisplay(); return; }
   const w = d.w, h = d.h;
   const fb = new Uint32Array(mem.buffer, p, w * h);
@@ -574,45 +713,186 @@ function scheduleDisplay() {
 
 // ---------------------------------------------------------------- start
 
+// Pointers arrive as signed 32-bit numbers: above 2 GB (a large guest
+// memory) they would be negative. Pass every number on as unsigned.
+function unsigned(o) {
+  const r = {};
+  for (const k of Object.keys(o)) {
+    const f = o[k];
+    r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x)));
+  }
+  return r;
+}
+
+function imports() {
+  const e = unsigned(env);
+  if (mem) e.memory = mem;
+  return { env: e, wasi_snapshot_preview1: unsigned(wasi) };
+}
+
+/// The engine's memory import (env.memory): { at (offset of its flags
+/// byte), flags, min, max }, or null when the module has its own memory.
+function memoryImport(b) {
+  const leb = (i) => { let r = 0, s = 0, c; do { c = b[i++]; r += (c & 0x7F) * 2 ** s; s += 7; } while (c & 0x80); return [r, i]; };
+  let i = 8;
+  while (i < b.length) {
+    const id = b[i++];
+    let n;
+    [n, i] = leb(i);
+    if (id === 2) {
+      let j = i, count, len;
+      [count, j] = leb(j);
+      for (let k = 0; k < count; k++) {
+        [len, j] = leb(j); const mod = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        [len, j] = leb(j); const name = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        const kind = b[j++];
+        if (kind === 0) { [, j] = leb(j); continue; }
+        if (kind === 3) { j += 2; continue; }
+        if (kind === 1) { j++; const fl = b[j++]; [, j] = leb(j); if (fl & 1) [, j] = leb(j); continue; }
+        if (kind !== 2) return null;
+        const at = j, flags = b[j++];
+        let min, max = 0;
+        [min, j] = leb(j);
+        if (flags & 1) [max, j] = leb(j);
+        if (mod === 'env' && name === 'memory') return { at, flags, min, max };
+      }
+      return null;
+    }
+    i += n;
+  }
+  return null;
+}
+
+/// A shared memory as large as the browser reserves (all of it is reserved up front).
+function sharedMemory(min) {
+  for (const max of [65536, 49152, 32768, 24576, 16384, 12288, 8192]) {
+    if (max < min) break;
+    try {
+      const m = new WebAssembly.Memory({ initial: min, maximum: max, shared: true });
+      sharedMax.set(m, max);
+      return m;
+    } catch (e) { /* try less */ }
+  }
+  return null;
+}
+const sharedMax = new WeakMap();
+/// Maximum size of a memory in 64 KB pages.
+function memoryPages(m) { return sharedMax.get(m) || 65536; }
+
 async function start(config) {
   if (typeof WebAssembly === 'undefined') {
     post({ t: 'nowasm' });
     return;
   }
   try {
-    const res = await fetch(BASE + (config.wasm || 'engine.wasm'));
+    const wasmName = config.wasm || 'engine.wasm';
+    const res = await fetch(BASE + wasmName);
     if (!res.ok) throw new Error('engine.wasm: HTTP ' + res.status);
-    const bytes = await res.arrayBuffer();
-    const module = await WebAssembly.compile(bytes);
-    // Pointers arrive as signed 32-bit numbers: above 2 GB (a large guest
-    // memory) they would be negative. Pass every number on as unsigned.
-    const unsigned = (o) => {
-      const r = {};
-      for (const k of Object.keys(o)) {
-        const f = o[k];
-        r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x)));
+    let bytes = new Uint8Array(await res.arrayBuffer());
+    const want = Math.max(1, Math.min(7, (config.cpus | 0) || 1));
+    const imp = memoryImport(bytes);
+    let shared = false, why = '';
+    if (imp && (imp.flags & 2)) {
+      if (want > 1) {
+        if (!inWorker) why = 'the engine runs in the page';
+        else if (!self.crossOriginIsolated) why = 'the page is not cross-origin isolated';
+        else if (typeof SharedArrayBuffer === 'undefined') why = 'no SharedArrayBuffer';
+        else if (!(mem = sharedMemory(imp.min))) why = 'no shared memory';
+        else shared = true;
       }
-      return r;
-    };
-    const instance = await WebAssembly.instantiate(module, { env: unsigned(env), wasi_snapshot_preview1: unsigned(wasi) });
+      if (!shared) {
+        // One worker: the same engine with an ordinary memory.
+        bytes = bytes.slice();
+        bytes[imp.at] = imp.flags & ~2;
+        mem = new WebAssembly.Memory({ initial: imp.min, maximum: imp.max || 65536 });
+      }
+    } else if (want > 1) {
+      why = 'this engine has no shared memory';
+    }
+    if (why) log('multi-core: ' + why + ', running 1 CPU');
+    if (shared) {
+      // All of a shared memory is reserved up front: the browser may give
+      // less than 4 GB. Keep the guest's RAM within it (with room for the
+      // emulator's own data).
+      const limitMB = Math.floor(memoryPages(mem) * 64 / 1024) - Math.ceil(imp.min * 64 / 1024) - 256;
+      if ((config.memoryMB || 512) > limitMB) {
+        log('multi-core: memory limited to ' + limitMB + ' MB (shared memory of ' + Math.floor(memoryPages(mem) / 16) + ' MB)');
+        config = Object.assign({}, config, { memoryMB: limitMB });
+      }
+    }
+    const module = await WebAssembly.compile(bytes);
+    const instance = await WebAssembly.instantiate(module, imports());
     ex = instance.exports;
-    mem = ex.memory;
+    if (!mem) mem = ex.memory;
     table = ex.__indirect_function_table;
     ex._initialize();
-    const json = new TextEncoder().encode(JSON.stringify(Object.assign({ jitAsync: true }, config)));
+    const cfg = Object.assign({ jitAsync: true }, config, { sharedMemory: shared, cpus: shared ? want : 1 });
+    const json = new TextEncoder().encode(JSON.stringify(cfg));
     let rc = -1;
     withBytes(json, (p, n) => { rc = ex.engine_init(p, n); });
     if (rc !== 0) { stopped('engine_init failed (' + rc + ')'); return; }
+    const cpus = shared ? ex.engine_cpus() : 1;
+    if (cpus > 1) {
+      const ctl = ex.engine_smp_ctl() >>> 0;
+      I32 = new Int32Array(mem.buffer);
+      F64 = new Float64Array(mem.buffer);
+      gil = ctl >>> 2;
+      wakeAt = gil + 16;
+      clockAt = (ctl + 8) / 8;
+      const harts = [];
+      for (let k = 1; k < cpus; k++) {
+        const top = (ex.engine_alloc(STACK) >>> 0) + STACK;
+        harts.push({ hart: k, stack: top - (top % 16) });
+      }
+      multi = true;
+      const m = { t: 'spawn', memory: mem, ctl, body: bodyMode, harts, wasm: wasmName };
+      try {
+        post(Object.assign({ module }, m));
+      } catch (e) {
+        post(m);   // (the module cannot be sent: each worker compiles it)
+      }
+      log('multi-core: ' + cpus + ' CPUs, one worker each');
+    }
     if (config.display) {
       const [w, h] = config.display;
       display = { w, h, shadow: new Uint32Array(w * h), busy: false, timer: 0, interval: 50, sent: 0 };
     }
     running = true;
-    post({ t: 'running', mode: inWorker ? 'worker' : 'page', body: bodyMode });
+    post({ t: 'running', mode: inWorker ? 'worker' : 'page', body: bodyMode, cpus });
     schedule(0);
     scheduleDisplay();
   } catch (e) {
     stopped('start failed: ' + e + '\n' + (e.stack || ''));
+  }
+}
+
+/// Run hart m.hart on this worker (sent by the page for the boot hart's worker).
+async function startSecondary(m) {
+  try {
+    hartId = m.hart;
+    mem = m.memory;
+    bodyMode = m.body;
+    nextFD = 4 + hartId * 100000;
+    let module = m.module;
+    if (!(module instanceof WebAssembly.Module)) {
+      const res = await fetch(BASE + m.wasm);
+      module = await WebAssembly.compile(await res.arrayBuffer());
+    }
+    // The memory is initialised already (its start function only runs once).
+    const instance = await WebAssembly.instantiate(module, imports());
+    ex = instance.exports;
+    table = ex.__indirect_function_table;
+    ex.__stack_pointer.value = m.stack;
+    I32 = new Int32Array(mem.buffer);
+    F64 = new Float64Array(mem.buffer);
+    gil = m.ctl >>> 2;
+    wakeAt = gil + 16 * (hartId + 1);
+    clockAt = (m.ctl + 8) / 8;
+    multi = true;
+    running = true;
+    schedule(0);
+  } catch (e) {
+    log('hart ' + m.hart + ': start failed: ' + e + '\n' + (e.stack || ''));
   }
 }
 
@@ -624,6 +904,9 @@ function handle(m) {
     case 'start':
       start(m.config);
       break;
+    case 'secondary':
+      startSecondary(m);
+      break;
     case 'input':
       if (ex && running) { withBytes(b64decode(m.b64), (p, n) => ex.engine_input(p, n)); wake(); }
       break;
@@ -634,17 +917,19 @@ function handle(m) {
       }
       break;
     case 'control':
-      if (ex && running) { ex.engine_control(m.cmd, m.arg | 0); wake(); }
+      if (ex && running) { locked(() => ex.engine_control(m.cmd, m.arg | 0)); wake(); }
       break;
     case 'pointer':
       if (ex && running) {
-        ex.engine_pointer(m.x, m.y);
-        if (m.button !== undefined && m.button !== null) ex.engine_control(m.down ? 7 : 8, m.button);
+        locked(() => {
+          ex.engine_pointer(m.x, m.y);
+          if (m.button !== undefined && m.button !== null) ex.engine_control(m.down ? 7 : 8, m.button);
+        });
         wake();
       }
       break;
     case 'status':
-      post({ t: 'status', value: ex ? ex.engine_status() : 0 });
+      post({ t: 'status', value: ex ? locked(() => ex.engine_status()) : 0 });
       break;
     case 'fbAck':
       if (display) {
@@ -657,13 +942,23 @@ function handle(m) {
     case 'pause':
       paused = true;
       if (timer) { clearTimeout(timer); timer = 0; }
+      if (multi) locked(() => ex.engine_set_paused(1));
       post({ t: 'paused' });
       break;
     case 'resume':
-      if (paused) { paused = false; post({ t: 'resumed' }); schedule(0); }
+      if (paused) {
+        paused = false;
+        if (multi) locked(() => ex.engine_set_paused(0));
+        post({ t: 'resumed' });
+        schedule(0);
+      }
       break;
     case 'stop':
-      if (ex && running) { paused = false; ex.engine_control(2, 0); schedule(0); } else stopped();
+      if (ex && running) {
+        paused = false;
+        locked(() => { if (multi) ex.engine_set_paused(0); ex.engine_control(2, 0); });
+        schedule(0);
+      } else stopped();
       break;
   }
 }

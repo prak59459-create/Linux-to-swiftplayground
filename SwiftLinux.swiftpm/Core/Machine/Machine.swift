@@ -170,7 +170,15 @@ public final class Machine {
         for h in hs { h.smp = n > 1 }
         plic = PLIC(contexts: 2 * n)
         clint = CLINT(harts: n)
+        #if !os(WASI)
+        // (WebAssembly: harts on several workers run Swift code under one lock.)
         if n > 1 { bus.mmioLock = ioLock }
+        #endif
+        if n > 1 {
+            bus.peerPurge = { [unowned self] from, page in
+                for h in self.harts where h !== from { h.purgeWriteTLB(page, keepHost: true) }
+            }
+        }
         sbi = SBI(machine: self)
         setupDevices()
         try setupVirtio()
@@ -293,7 +301,9 @@ public final class Machine {
         consoleBuffer.append(contentsOf: bytes)
         let full = consoleBuffer.count >= 4096
         consoleLock.unlock()
-        if full { flushConsole() }
+        // Several workers: only the boot hart's worker sends console output,
+        // which keeps it in order.
+        if full && WorkerSMP.currentHart == 0 { flushConsole() }
     }
 
     func flushConsole() {
@@ -308,10 +318,14 @@ public final class Machine {
 
     /// Run device code: holds the I/O lock when several harts run.
     @inline(__always) func withDevices<T>(_ body: () throws -> T) rethrows -> T {
+        #if os(WASI)
+        return try body()
+        #else
         if !smp { return try body() }
         ioLock.lock()
         defer { ioLock.unlock() }
         return try body()
+        #endif
     }
 
     /// Pending console input not yet delivered to the UART.
@@ -616,18 +630,22 @@ public final class Machine {
         if rebootRequested {
             rebootRequested = false
             flushConsole()
+            parkWorkers()
             do { try reset() } catch {
                 log("reboot failed: \(error)")
                 stopRequested = true
                 setPower(.poweredOff)
                 return .poweredOff
             }
+            unparkWorkers()
             return .ran
         }
         feedUART()
+        if smp { for v in virtio { v?.runDeferred() } }
         let h = hart
         let hs = h.s
         h.serviceRemote()
+        updateSliceMips()
         if hs.pointee.wfi {
             updateTimers(h)
             if h.pendingBits != 0 {
@@ -664,13 +682,97 @@ public final class Machine {
         h.jitTick()
         let now = Machine.monotonicNs()
         if now &- lastConsoleFlush > 15_000_000 { flushConsole() }
+        updateSliceMips()
+        return .ran
+    }
+
+    private func updateSliceMips() {
+        let now = Machine.monotonicNs()
         if now &- mipsWindowStart > 1_000_000_000 {
             let total = instructionsExecuted
             mips = Double(total &- sliceMipsBase) / (Double(now &- mipsWindowStart) / 1e9) / 1e6
             mipsWindowStart = now
             sliceMipsBase = total
         }
-        return .ran
+    }
+
+    // MARK: - Harts on other workers (multi-core WebAssembly engine)
+
+    /// Lets another worker run Swift code (releases the global lock for a
+    /// moment; see WorkerSMP). Set by the WebAssembly host.
+    nonisolated(unsafe) public static var smpYield: (() -> Void)? = nil
+    /// The whole machine is paused (secondary harts wait).
+    public var smpPaused = false
+    /// Secondary harts inside runHartSlice (bit per hart).
+    private var smpInside: UInt64 = 0
+
+    /// Stop all secondary harts before the boot hart resets the machine.
+    private func parkWorkers() {
+        guard smp, WorkerSMP.control != nil else { return }
+        parkRequested = true
+        for h in harts.dropFirst() {
+            h.s.pointee.breakBatch = true
+            h.jitCtx.pointee.stop = 1
+            h.waiter.wake()
+        }
+        let deadline = Machine.monotonicNs() &+ 5_000_000_000
+        while smpInside != 0 && Machine.monotonicNs() < deadline {
+            guard let y = Machine.smpYield else { break }
+            y()
+        }
+    }
+
+    private func unparkWorkers() {
+        guard smp, WorkerSMP.control != nil else { return }
+        parkRequested = false
+        for h in harts.dropFirst() { h.waiter.wake() }
+    }
+
+    /// One step of the run loop of secondary hart `i` on its own worker.
+    /// Returns -1 when the machine is off, 0 to be called again right away,
+    /// or n > 0: nothing to do for up to n ms (or until the hart's waiter is woken).
+    public func runHartSlice(_ i: Int, maxInstructions: Int) -> Int32 {
+        guard i > 0 && i < harts.count else { return -1 }
+        if stopRequested { return -1 }
+        if !sliceStarted || parkRequested || smpPaused { return 50 }
+        let bit = UInt64(1) << UInt64(i)
+        smpInside |= bit
+        defer { smpInside &= ~bit }
+        let h = harts[i]
+        let hs = h.s
+        h.serviceRemote()
+        var st = h.runState
+        if st == HartRunState.startPending {
+            let pc = hs.pointee.startAddr, opaque = hs.pointee.startOpaque
+            h.reset(pc: pc)
+            prepareSupervisorEntry(hart: h, pc: pc, a0: UInt64(h.index), a1: opaque)
+            h.runState = HartRunState.started
+            st = HartRunState.started
+        }
+        if st != HartRunState.started { return h.hasRemoteWork ? 0 : 100 }
+        if hs.pointee.wfi {
+            updateTimers(h)
+            if h.pendingBits != 0 {
+                hs.pointee.wfi = false
+            } else if h.hasRemoteWork {
+                return 0
+            } else {
+                return max(1, msUntilNextTimer(h))
+            }
+        }
+        var executed = 0
+        let chunk = h.jitInstall != nil ? 65536 : 16384
+        while executed < maxInstructions {
+            let n = h.execute(min(chunk, maxInstructions - executed))
+            executed += n
+            h.executed &+= UInt64(n)
+            updateTimers(h)
+            h.serviceRemote()
+            h.checkInterrupts()
+            if hs.pointee.wfi || stopRequested || parkRequested || smpPaused || n == 0 { break }
+        }
+        h.jitTick()
+        return 0
     }
 
     // MARK: - Secondary harts
@@ -1021,7 +1123,11 @@ public final class EventWaiter {
 
     public var readFD: Int32 { return fds[0] }
 
+    /// Wakes the hart's worker instead of the pipe (multi-core WebAssembly engine).
+    public var onWake: (() -> Void)?
+
     public func wake() {
+        if let w = onWake { w(); return }
         var b: UInt8 = 1
         _ = write(fds[1], &b, 1)
     }

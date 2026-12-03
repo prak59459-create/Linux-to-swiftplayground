@@ -88,7 +88,15 @@ extension Hart {
                     if v < 0x8000_0000 { bounceSlot = slot }
                     #if JITPROFILE
                     Hart.profile[v >= 0x8000_0000 ? 498 : 499] &+= 1
-                    if v < 0x8000_0000 { Hart.missProfile[pc, default: 0] &+= 1 }
+                    if v < 0x8000_0000 {
+                        Hart.missProfile[pc, default: 0] &+= 1
+                        if slot.pointee.op == .undecoded { decodeSlot(slot, page) }
+                        let k = v == Hart.jitQueued ? 1 : (v == Hart.jitNever ? 2 : 0)
+                        var c = Hart.missKinds[pc] ?? [0, 0, 0]
+                        c[k] += 1
+                        Hart.missKinds[pc] = c
+                        Hart.missInfo[pc] = String(format: "op %d raw %08x counting %d queued %d never %d (threshold %d)", Int(slot.pointee.op.rawValue), slot.pointee.raw, c[0], c[1], c[2], Int(jitThreshold))
+                    }
                     #endif
                 }
                 if v >= 0x8000_0000, jitDispatcher != 0, let cache = jitCache {
@@ -101,7 +109,10 @@ extension Hart {
                     let ctx = jitCtx
                     // Privilege level and jump cache generation (see clearJITCache).
                     let priv = UInt32(truncatingIfNeeded: s.pointee.priv) | (jitCacheGen << 2)
-                    let ce = cache + Int(truncatingIfNeeded: (pc &>> 1) & UInt64(JITCache.count - 1))
+                    // The first entry of its set; a current entry there for
+                    // another pc moves to the second (whose entry goes).
+                    let ce = cache + JITCache.set(pc)
+                    if ce.pointee.pc != pc && ce.pointee.priv >> 2 == jitCacheGen { (ce + 1).pointee = ce.pointee }
                     ce.pointee.pc = pc
                     ce.pointee.fn = v & 0x7FFF_FFFF
                     ce.pointee.priv = priv
@@ -113,6 +124,9 @@ extension Hart {
                     ctx.pointee.priv = priv
                     ctx.pointee.cache = cache
                     ctx.pointee.stop = 0
+                    // Another hart may have asked this one to stop (after the
+                    // reset of `stop`, which it sets after breakBatch).
+                    if smp && s.pointee.breakBatch { break run }
                     let fn = unsafeBitCast(UInt(jitDispatcher), to: JITBlockFn.self)
                     #if JITPROFILE
                     // Debugging: run a selected block alone and compare with the interpreter.
@@ -180,6 +194,9 @@ extension Hart {
                         n &+= done
                         pc = ctx.pointee.pc
                         fromJIT = true
+                        // (Translated code also sets it: interrupts enabled
+                        // with one pending.)
+                        if s.pointee.breakBatch { break run }
                         continue run
                     }
                     // Left before its first instruction: interpret it.
@@ -296,7 +313,7 @@ extension Hart {
             case .ld:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
                     x[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
                 } else {
@@ -317,7 +334,7 @@ extension Hart {
             case .ldC:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
                     x[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
                 } else {
@@ -341,7 +358,7 @@ extension Hart {
             case .lw:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
                     x[d.rd] = sext32(UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee))
                 } else {
@@ -362,7 +379,7 @@ extension Hart {
             case .lwC:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
                     x[d.rd] = sext32(UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee))
                 } else {
@@ -386,7 +403,7 @@ extension Hart {
             case .lwu:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
                     x[d.rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
                 } else {
@@ -407,7 +424,7 @@ extension Hart {
             case .lh:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
                     x[d.rd] = UInt64(bitPattern: Int64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: Int16.self).pointee))
                 } else {
@@ -428,7 +445,7 @@ extension Hart {
             case .lhu:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
                     x[d.rd] = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee)
                 } else {
@@ -449,7 +466,7 @@ extension Hart {
             case .lb:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn {
                     x[d.rd] = UInt64(bitPattern: Int64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: Int8.self)))
                 } else {
@@ -470,7 +487,7 @@ extension Hart {
             case .lbu:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = rTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn {
                     x[d.rd] = UInt64(e.pointee.host!.load(fromByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self))
                 } else {
@@ -493,7 +510,7 @@ extension Hart {
             case .sd:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
                     (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = x[d.rs2]
                 } else {
@@ -509,7 +526,7 @@ extension Hart {
             case .sdC:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 7) == 0 {
                     (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = x[d.rs2]
                 } else {
@@ -528,7 +545,7 @@ extension Hart {
             case .sw:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
                     (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: x[d.rs2])
                 } else {
@@ -544,7 +561,7 @@ extension Hart {
             case .swC:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 3) == 0 {
                     (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: x[d.rs2])
                 } else {
@@ -563,7 +580,7 @@ extension Hart {
             case .sh:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && (addr & 1) == 0 {
                     (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: x[d.rs2])
                 } else {
@@ -579,7 +596,7 @@ extension Hart {
             case .sb:
                 let addr = x[d.rs1] &+ d.imm
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn {
                     e.pointee.host!.storeBytes(of: UInt8(truncatingIfNeeded: x[d.rs2]), toByteOffset: Int(truncatingIfNeeded: addr & 0xFFF), as: UInt8.self)
                 } else {
@@ -611,14 +628,14 @@ extension Hart {
                 var done = false
                 switch d.pointee.op {
                 case .fld, .fldC:
-                    let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                    let e = rTLB + Hart.tlbIndex(vpn)
                     if e.pointee.tag == vpn && (addr & 7) == 0 {
                         f[d.rd] = (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee
                         setFSDirty()
                         done = true
                     }
                 case .flw:
-                    let e = rTLB + Int(truncatingIfNeeded: vpn & 1023)
+                    let e = rTLB + Hart.tlbIndex(vpn)
                     if e.pointee.tag == vpn && (addr & 3) == 0 {
                         let v = UInt64((e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee)
                         f[d.rd] = 0xFFFF_FFFF_0000_0000 | v
@@ -626,13 +643,13 @@ extension Hart {
                         done = true
                     }
                 case .fsd, .fsdC:
-                    let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                    let e = wTLB + Hart.tlbIndex(vpn)
                     if e.pointee.tag == vpn && (addr & 7) == 0 {
                         (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt64.self).pointee = f[d.rs2]
                         done = true
                     }
                 default: // .fsw
-                    let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                    let e = wTLB + Hart.tlbIndex(vpn)
                     if e.pointee.tag == vpn && (addr & 3) == 0 {
                         (e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: f[d.rs2])
                         done = true
@@ -990,7 +1007,7 @@ extension Hart {
             case .amow, .amod:
                 let addr = x[d.rs1]
                 let vpn = addr &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 let size: UInt64 = d.pointee.op == .amod ? 8 : 4
                 if e.pointee.tag == vpn && (addr & (size &- 1)) == 0 && amoFast(d.pointee, e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)) {
                     // done
@@ -1010,7 +1027,7 @@ extension Hart {
             case .cbozero:
                 let base = x[d.rs1] & ~UInt64(63)
                 let vpn = base &>> 12
-                let e = wTLB + Int(truncatingIfNeeded: vpn & 1023)
+                let e = wTLB + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn && cboZeroAllowed() {
                     memset(e.pointee.host! + Int(truncatingIfNeeded: base & 0xFFF), 0, 64)
                 } else {
@@ -1110,6 +1127,8 @@ extension Hart {
     nonisolated(unsafe) public static var stepLog: ((String) -> Void)? = nil
     /// Untranslated code that translated code jumped to: pc -> count.
     nonisolated(unsafe) public static var missProfile = [UInt64: Int]()
+    nonisolated(unsafe) public static var missInfo = [UInt64: String]()
+    nonisolated(unsafe) public static var missKinds = [UInt64: [Int]]()
     #endif
     /// Entries of the indirect jump target hints (`jalrHints`).
     static let hintCount = 1024
@@ -1179,6 +1198,7 @@ extension Hart {
                 MemoryLayout<HartState>.offset(of: \HartState.fflags)!)) : 0,
             frm: jitFloat ? UInt32(truncatingIfNeeded: UInt(bitPattern: UnsafeMutableRawPointer(s) +
                 MemoryLayout<HartState>.offset(of: \HartState.frm)!)) : 0,
+            state: MemoryLayout<UInt>.size == 4 ? UInt32(truncatingIfNeeded: UInt(bitPattern: UnsafeMutableRawPointer(s))) : 0,
             innerLoops: jitInnerLoops & 1 != 0,
             reinline: jitInnerLoops & 2 != 0 && jitDebugSelect(pc),
             log: debugLog)
@@ -1227,7 +1247,7 @@ extension Hart {
             for p in pending { pendingSlot(p)?.pointee = Hart.jitNever }
         }
         if jitDispatcher == 0 {
-            let d = BlockTranslator.dispatcherModule()
+            let d = BlockTranslator.dispatcherModule(hart: index)
             let fn = d.withUnsafeBytes { install($0.baseAddress!, $0.count, 1) }
             if fn == 0 || fn >= 0x8000_0000 { give_up(); jitInstall = nil; return }
             jitDispatcher = fn
@@ -1275,6 +1295,8 @@ extension Hart {
                 if let ram = bus.ram {
                     bus.codeFlags[q] |= Hart.jitBit
                     purgeWriteTLB(ram.host + (q << 12))
+                    // Other harts' stores to it must take the slow path too.
+                    bus.peerPurge?(self, ram.host + (q << 12))
                 }
             }
         }
