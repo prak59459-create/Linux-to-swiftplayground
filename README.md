@@ -25,6 +25,10 @@ GUI デスクトップを動かしたりできます。
 |---|---|---|
 | ![Alpine](docs/alpine-framebuffer.png) | ![X11](docs/x11-desktop.png) | ![Debian](docs/debian-installer.png) |
 
+| Xubuntu 26.04 ライブデスクトップ（Xfce） | Xubuntu 26.04 インストーラ |
+|---|---|
+| ![Xubuntu](docs/xubuntu-desktop.png) | ![Xubuntu installer](docs/xubuntu-installer.png) |
+
 ## できること
 
 - **本物の Linux** が動きます（同梱: Linux 6.18 LTS + Alpine Linux 3.24）。`apk add` で何でも追加できます。
