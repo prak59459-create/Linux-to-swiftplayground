@@ -66,8 +66,14 @@ public enum MStatus {
     public static let mppShift: UInt64 = 11
     public static let fsShift: UInt64 = 13
     public static let sstatusMask: UInt64 = SIE | SPIE | UBE | SPP | VS | FS | XS | SUM | MXR | UXL | SD
-    public static let mstatusWritable: UInt64 = SIE | MIE | SPIE | MPIE | SPP | MPP | FS | MPRV | SUM | MXR | TVM | TW | TSR
-    public static let sstatusWritable: UInt64 = SIE | SPIE | SPP | FS | SUM | MXR
+    public static let mstatusWritable: UInt64 = SIE | MIE | SPIE | MPIE | SPP | MPP | VS | FS | MPRV | SUM | MXR | TVM | TW | TSR
+    public static let sstatusWritable: UInt64 = SIE | SPIE | SPP | VS | FS | SUM | MXR
+
+    /// mstatus with SD recomputed from FS, VS and XS.
+    @inline(__always) public static func withSD(_ v: UInt64) -> UInt64 {
+        if (v & FS) == FS || (v & VS) == VS || (v & XS) == XS { return v | SD }
+        return v & ~SD
+    }
 }
 
 /// One entry of the software TLB.
@@ -161,4 +167,12 @@ public struct HartState {
 
     // HLE SBI timer
     public var sbiTimecmp: UInt64 = UInt64.max
+
+    // Vector extension
+    public var vl: UInt64 = 0
+    /// vtype; bit 63 (vill) set while no valid configuration is selected.
+    public var vtype: UInt64 = 1 << 63
+    public var vstart: UInt64 = 0
+    public var vxrm: UInt64 = 0
+    public var vxsat: UInt64 = 0
 }

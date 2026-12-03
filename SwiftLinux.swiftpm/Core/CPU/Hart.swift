@@ -8,6 +8,9 @@ public final class Hart {
     public let x: UnsafeMutablePointer<UInt64>
     /// FP registers f0..f31 (raw bits, singles are NaN-boxed).
     public let f: UnsafeMutablePointer<UInt64>
+    /// Vector registers v0..v31 (VLEN = 128 bits, 16 bytes each, contiguous
+    /// so that a register group is a single array of elements).
+    public let v: UnsafeMutableRawPointer
     /// CSRs and bookkeeping.
     public let s: UnsafeMutablePointer<HartState>
     public let bus: Bus
@@ -146,6 +149,8 @@ public final class Hart {
         x.initialize(repeating: 0, count: 34)
         f = .allocate(capacity: 32)
         f.initialize(repeating: 0, count: 32)
+        v = UnsafeMutableRawPointer.allocate(byteCount: Hart.vregBytes, alignment: 16)
+        memset(v, 0, Hart.vregBytes)
         s = .allocate(capacity: 1)
         s.initialize(to: HartState())
         index = Int(hartID)
@@ -171,6 +176,7 @@ public final class Hart {
     deinit {
         x.deallocate()
         f.deallocate()
+        v.deallocate()
         s.deallocate()
         tlb.deallocate()
         var i = 0
@@ -198,10 +204,11 @@ public final class Hart {
         s.pointee.startAddr = start
         s.pointee.startOpaque = opaque
         for i in 0..<32 { x[i] = 0; f[i] = 0 }
+        memset(v, 0, Hart.vregBytes)
         s.pointee.pc = pc
         s.pointee.priv = Priv.M
-        // RV64 with A C D F I M S U
-        let ext: UInt64 = 0x14_112D   // bits A(0) C(2) D(3) F(5) I(8) M(12) S(18) U(20)
+        // RV64 with A C D F I M S U V
+        let ext: UInt64 = 0x34_112D   // bits A(0) C(2) D(3) F(5) I(8) M(12) S(18) U(20) V(21)
         let mxl64: UInt64 = 0x8000_0000_0000_0000   // MXL = 2 (64-bit)
         s.pointee.misa = mxl64 | ext
         let xl64: UInt64 = 0xA_0000_0000   // UXL = SXL = 2 (64-bit)

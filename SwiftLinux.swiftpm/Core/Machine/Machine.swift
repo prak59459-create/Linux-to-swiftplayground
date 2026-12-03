@@ -962,10 +962,13 @@ public final class Machine {
             cpu.prop("reg", u32: UInt32(h.index))
             cpu.prop("status", "okay")
             cpu.prop("compatible", "riscv")
-            cpu.prop("riscv,isa", "rv64imafdc_zicntr_zicsr_zifencei_zihintpause_zba_zbb_zbc_zbs_zicond_zicboz_sstc")
+            cpu.prop("riscv,isa", "rv64imafdcv_zicntr_zicsr_zifencei_zihintntl_zihintpause_zimop_zicond_zicboz_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbc_zbs_zkt_zvbb_zvkb_zvkt_zvfhmin_sstc")
             cpu.prop("riscv,isa-base", "rv64i")
-            cpu.prop("riscv,isa-extensions", strings: ["i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei",
-                                                        "zihintpause", "zba", "zbb", "zbc", "zbs", "zicond", "zicboz", "sstc"])
+            cpu.prop("riscv,isa-extensions", strings: ["i", "m", "a", "f", "d", "c", "v", "zicntr", "zicsr", "zifencei",
+                                                        "zihintntl", "zihintpause", "zimop", "zicond", "zicboz",
+                                                        "zfa", "zfhmin", "zca", "zcb", "zcd", "zcmop",
+                                                        "zba", "zbb", "zbc", "zbs", "zkt",
+                                                        "zvbb", "zvkb", "zvkt", "zvfhmin", "sstc"])
             cpu.prop("riscv,cboz-block-size", u32: 64)
             cpu.prop("mmu-type", "riscv,sv39")
             let intc = cpu.child("interrupt-controller")

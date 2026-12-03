@@ -130,6 +130,9 @@ struct NewVMView: View {
         case .bundledAlpine:
             return "アプリに同梱された Alpine Linux をすぐに起動できます。apk add で何でも追加できます。"
         case .download:
+            if OSCatalogEntry.all[catalogIndex].diskImage {
+                return "公式サイトからインストール済みのディスクイメージをダウンロードして展開します。終わったらすぐ起動でき、初回だけ起動に数分かかります。RISC-V 版がない Lubuntu / Puppy Linux の代わりに、同じデスクトップの openSUSE を使えます。"
+            }
             return "公式サイトからインストーラISOをダウンロードし、空のディスクと一緒に仮想マシンを作ります。起動後はインストーラの指示に従ってディスクへインストールしてください。"
         case .importImage:
             return "ファイルアプリから RISC-V 64bit 用の ISO やディスクイメージを読み込みます。UEFI で起動できるものに対応しています。"

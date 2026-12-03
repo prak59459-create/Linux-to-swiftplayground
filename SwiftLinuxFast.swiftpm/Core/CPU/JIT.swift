@@ -600,8 +600,8 @@ struct BlockTranslator {
             let rs1 = Int((d.raw >> 15) & 31)
             if (d.raw & 0x7F) != 0x53 { return (0, 0, 32) }
             switch d.raw >> 25 {
-            case 0x68, 0x69, 0x78, 0x79: return (rs1, 0, 32)
-            case 0x50, 0x51, 0x60, 0x61, 0x70, 0x71: return (0, 0, rd == 0 ? 32 : rd)
+            case 0x68, 0x69, 0x78, 0x79, 0x7A: return (rs1, 0, 32)
+            case 0x50, 0x51, 0x60, 0x61, 0x70, 0x71, 0x72: return (0, 0, rd == 0 ? 32 : rd)
             default: return (0, 0, 32)
             }
         default:

@@ -14,7 +14,7 @@ const imports = {
     host_console: (p, n) => { process.stdout.write(new Uint8Array(mem.buffer, p, n)); },
     host_log: (p, n) => { process.stderr.write('[engine] ' + dec.decode(new Uint8Array(mem.buffer, p, n)) + '\n'); },
     host_net_tx: () => {},
-    host_event: () => {}, jit_install_async: () => 0,
+    host_event: () => {}, jit_install_async: () => 0, host_yield: () => {}, host_wake: () => {},
     jit_install: (p, n, count) => {
       try {
         const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
@@ -37,11 +37,51 @@ const wasi = new WASI({ version: 'preview1', args: ['engine'], env: {}, preopens
 const wrapped = {};
 for (const [k, f] of Object.entries(wasi.wasiImport)) wrapped[k] = (...a) => f(...a);
 imports.wasi_snapshot_preview1 = wrapped;
-const module = await WebAssembly.compile(await readFile(wasmPath));
+// The engine imports its memory (shared, for several workers): give it an
+// ordinary one, as engine-worker.js does for a single worker.
+function memoryImport(b) {
+  const leb = (i) => { let r = 0, s = 0, c; do { c = b[i++]; r += (c & 0x7F) * 2 ** s; s += 7; } while (c & 0x80); return [r, i]; };
+  let i = 8;
+  while (i < b.length) {
+    const id = b[i++];
+    let n;
+    [n, i] = leb(i);
+    if (id === 2) {
+      let j = i, count, len;
+      [count, j] = leb(j);
+      for (let k = 0; k < count; k++) {
+        [len, j] = leb(j); const mod = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        [len, j] = leb(j); const name = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        const kind = b[j++];
+        if (kind === 0) { [, j] = leb(j); continue; }
+        if (kind === 3) { j += 2; continue; }
+        if (kind === 1) { j++; const fl = b[j++]; [, j] = leb(j); if (fl & 1) [, j] = leb(j); continue; }
+        if (kind !== 2) return null;
+        const at = j, flags = b[j++];
+        let min, max = 0;
+        [min, j] = leb(j);
+        if (flags & 1) [max, j] = leb(j);
+        if (mod === 'env' && name === 'memory') return { at, flags, min, max };
+      }
+      return null;
+    }
+    i += n;
+  }
+  return null;
+}
+let bytes = new Uint8Array(await readFile(wasmPath));
+const imp = memoryImport(bytes);
+if (imp) {
+  bytes[imp.at] = imp.flags & ~2;
+  mem = new WebAssembly.Memory({ initial: imp.min, maximum: imp.max || 65536 });
+  imports.env.memory = mem;
+}
+const module = await WebAssembly.compile(bytes);
 const instance = await WebAssembly.instantiate(module, imports);
-mem = instance.exports.memory;
+if (!mem) mem = instance.exports.memory;
 table = instance.exports.__indirect_function_table;
-wasi.initialize(instance);
+// (WASI needs the memory as an export; the engine imports it.)
+wasi.initialize(instance.exports.memory ? instance : { exports: Object.assign({}, instance.exports, { memory: mem }) });
 const ex = instance.exports;
 
 const cfg = new TextEncoder().encode(configJSON);

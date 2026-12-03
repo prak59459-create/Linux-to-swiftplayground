@@ -114,20 +114,54 @@ struct OSCatalogEntry: Identifiable, Hashable {
     var recommendedMemoryMB: Int = 1024
     var recommendedDiskGB: Int = 16
     var display: Bool = false
+    /// The file is an .xz compressed disk image with the OS already
+    /// installed: it becomes the machine's disk instead of an installer CD.
+    var diskImage: Bool = false
+
+    /// Ready-made openSUSE Tumbleweed images for RISC-V (UEFI) with a desktop.
+    static func openSUSEDesktop(_ id: String, _ flavor: String, name: String, detail: String,
+                                memoryMB: Int) -> OSCatalogEntry {
+        return OSCatalogEntry(id: id, name: name,
+                              detail: detail + "\nインストール不要で、ダウンロード後すぐ起動します（約2GBのダウンロード、展開後 約6GB）。ログイン: root　パスワード: linux",
+                              url: "https://download.opensuse.org/ports/riscv/tumbleweed/appliances/openSUSE-Tumbleweed-RISC-V-\(flavor)-efi.riscv64.raw.xz",
+                              recommendedMemoryMB: memoryMB, recommendedDiskGB: 16, display: true, diskImage: true)
+    }
 
     static let all: [OSCatalogEntry] = [
         OSCatalogEntry(id: "alpine", name: "Alpine Linux 3.24 (インストーラISO)",
-                       detail: "軽量。setup-alpine でディスクにインストール", url:
+                       detail: "軽量。setup-alpine でディスクにインストール。setup-desktop で Xfce / LXQt なども入れられます", url:
                         "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/riscv64/alpine-standard-3.24.4-riscv64.iso",
                        recommendedMemoryMB: 512, recommendedDiskGB: 8),
+        openSUSEDesktop("opensuse-icewm", "X11", name: "openSUSE IceWM デスクトップ (最軽量)",
+                        detail: "いちばん軽いデスクトップ（IceWM）。Puppy Linux のような軽さ重視の方に",
+                        memoryMB: 1536),
+        openSUSEDesktop("opensuse-xfce", "XFCE", name: "openSUSE Xfce デスクトップ (Xubuntu と同じ Xfce)",
+                        detail: "Xubuntu と同じ Xfce デスクトップ。軽くて使いやすい定番",
+                        memoryMB: 2048),
+        openSUSEDesktop("opensuse-lxqt", "LXQT", name: "openSUSE LXQt デスクトップ (Lubuntu と同じ LXQt)",
+                        detail: "Lubuntu と同じ LXQt デスクトップ。軽量な Qt 製デスクトップ",
+                        memoryMB: 2048),
+        openSUSEDesktop("opensuse-e20", "E20", name: "openSUSE Enlightenment デスクトップ",
+                        detail: "見た目が凝った軽量デスクトップ（Enlightenment）",
+                        memoryMB: 2048),
         OSCatalogEntry(id: "debian", name: "Debian 13 (netinst)",
-                       detail: "定番ディストリ。GUIデスクトップも選択可（非常に時間がかかります）",
+                       detail: "定番ディストリ。インストール中に Xfce / LXQt / LXDE などのデスクトップも選べます（非常に時間がかかります）",
                        url: "https://cdimage.debian.org/debian-cd/current/riscv64/iso-cd/",
                        checksumFile: "SHA256SUMS", match: "riscv64-netinst.iso",
                        recommendedMemoryMB: 1536, recommendedDiskGB: 16, display: true),
-        OSCatalogEntry(id: "ubuntu", name: "Ubuntu Server 24.04 LTS",
-                       detail: "Ubuntu サーバー版（RV64GC対応のLTS）",
-                       url: "https://cdimage.ubuntu.com/releases/24.04/release/",
+        OSCatalogEntry(id: "xubuntu", name: "Xubuntu 26.04 LTS (Xfce デスクトップ)",
+                       detail: "軽い Xfce デスクトップの Ubuntu（公式の RISC-V 版 minimal ISO、約3.1GB）。ライブ起動したデスクトップの「Install Xubuntu」でディスクへインストールします。重いのでメモリ 3GB 以上・CPU 4 コアがおすすめ",
+                       url: "https://cdimage.ubuntu.com/xubuntu/releases/26.04/release/",
+                       checksumFile: "SHA256SUMS", match: "minimal-riscv64.iso",
+                       recommendedMemoryMB: 3072, recommendedDiskGB: 24, display: true),
+        OSCatalogEntry(id: "ubuntu", name: "Ubuntu Server 26.04 LTS",
+                       detail: "Ubuntu サーバー版（最新の LTS）。インストール後に sudo apt install xubuntu-desktop-minimal で Xfce デスクトップにもできます",
+                       url: "https://cdimage.ubuntu.com/ubuntu/releases/26.04/release/",
+                       checksumFile: "SHA256SUMS", match: "live-server-riscv64.iso",
+                       recommendedMemoryMB: 2048, recommendedDiskGB: 16),
+        OSCatalogEntry(id: "ubuntu2404", name: "Ubuntu Server 24.04 LTS",
+                       detail: "ひとつ前の LTS。インストール後に sudo apt install xubuntu-desktop-minimal（または lubuntu-desktop）で Xubuntu / Lubuntu のデスクトップにできます",
+                       url: "https://cdimage.ubuntu.com/ubuntu/releases/24.04/release/",
                        checksumFile: "SHA256SUMS", match: "live-server-riscv64.iso",
                        recommendedMemoryMB: 2048, recommendedDiskGB: 16),
         OSCatalogEntry(id: "opensuse", name: "openSUSE Tumbleweed (NET)",

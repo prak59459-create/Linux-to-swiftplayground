@@ -140,7 +140,7 @@ final class VMStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.busyMessage = nil
-                if let e = err { self.errorMessage = e.localizedDescription }
+                if let e = err, !(e is CancellationError) { self.errorMessage = e.localizedDescription }
                 completion(err)
             }
         }
@@ -290,7 +290,8 @@ final class VMStore: ObservableObject {
 
     // MARK: - Downloads
 
-    /// Download an installer image from the catalog and attach it as a CD-ROM.
+    /// Download an OS from the catalog: an installer is attached as a CD-ROM,
+    /// a ready-made disk image is unpacked into the machine's first disk.
     func downloadInstaller(_ entry: OSCatalogEntry, to id: UUID, completion: @escaping (Bool) -> Void = { _ in }) {
         busyMessage = "\(entry.name) をダウンロードしています…"
         busyProgress = 0
@@ -312,6 +313,10 @@ final class VMStore: ObservableObject {
                     completion(false)
                     return
                 }
+                if entry.diskImage {
+                    self.installDiskImage(dst, to: id, completion: completion)
+                    return
+                }
                 if var vm = self.config(id) {
                     vm.disks.append(VMDiskConfig(fileName: dst.lastPathComponent, readOnly: true, isCDROM: true))
                     self.save(vm)
@@ -321,8 +326,51 @@ final class VMStore: ObservableObject {
         }
     }
 
+    /// Unpack a downloaded .xz disk image into the machine's disk0.img (kept at
+    /// least as large as the blank disk made for it) and delete the download.
+    func installDiskImage(_ xz: URL, to id: UUID, completion: @escaping (Bool) -> Void = { _ in }) {
+        let disk = folder(for: id).appendingPathComponent("disk0.img")
+        let minimum = ((try? FileManager.default.attributesOfItem(atPath: disk.path))?[.size] as? UInt64) ?? 0
+        unpackCancelled.value = false
+        let cancelled = unpackCancelled
+        runInBackground("ディスクイメージを展開しています…", { progress in
+            defer { try? FileManager.default.removeItem(at: xz) }
+            try XZ.unpack(from: xz.path, to: disk.path, minimumSize: minimum,
+                          isCancelled: { cancelled.value }, progress: progress)
+        }, completion: { err in
+            if err != nil {
+                // Leave a blank disk rather than a partial image.
+                try? FileManager.default.removeItem(at: disk)
+                self.createSparseFile(disk, bytes: max(minimum, 1 << 30))
+                completion(false)
+                return
+            }
+            if var vm = self.config(id) {
+                if !vm.disks.contains(where: { $0.fileName == "disk0.img" }) {
+                    vm.disks.insert(VMDiskConfig(fileName: "disk0.img"), at: 0)
+                }
+                if vm.display { vm.icon = "desktopcomputer" }
+                self.save(vm)
+            }
+            completion(true)
+        })
+    }
+
+    /// Set from the main thread, read by the unpacking thread.
+    final class Flag {
+        private let lock = NSLock()
+        private var v = false
+        var value: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return v }
+            set { lock.lock(); v = newValue; lock.unlock() }
+        }
+    }
+
+    private let unpackCancelled = Flag()
+
     func cancelDownload() {
         downloader.cancel()
+        unpackCancelled.value = true
         busyMessage = nil
     }
 }
