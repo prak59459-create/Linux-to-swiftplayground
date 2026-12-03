@@ -197,16 +197,53 @@ const env = {
 
 };
 
-const module = new WebAssembly.Module(read(wasmPath, 'binary'));
+// The engine imports its memory (shared, for several workers): one worker
+// gets an ordinary memory, the import changed to match (as engine-worker.js).
+function engineModule(b) {
+  const leb = (i) => { let r = 0, s = 0, c; do { c = b[i++]; r += (c & 0x7F) * 2 ** s; s += 7; } while (c & 0x80); return [r, i]; };
+  let i = 8;
+  while (i < b.length) {
+    const id = b[i++];
+    let n;
+    [n, i] = leb(i);
+    if (id === 2) {
+      let j = i, count, len;
+      [count, j] = leb(j);
+      for (let k = 0; k < count; k++) {
+        [len, j] = leb(j); const mod = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        [len, j] = leb(j); const name = String.fromCharCode(...b.subarray(j, j + len)); j += len;
+        const kind = b[j++];
+        if (kind === 0) { [, j] = leb(j); continue; }
+        if (kind === 3) { j += 2; continue; }
+        if (kind === 1) { j++; const fl = b[j++]; [, j] = leb(j); if (fl & 1) [, j] = leb(j); continue; }
+        const at = j, flags = b[j++];
+        let min, max = 0;
+        [min, j] = leb(j);
+        if (flags & 1) [max, j] = leb(j);
+        if (mod === 'env' && name === 'memory') {
+          b[at] = flags & ~2;
+          return { module: new WebAssembly.Module(b), memory: new WebAssembly.Memory({ initial: min, maximum: max || 65536 }) };
+        }
+      }
+    }
+    i += n;
+  }
+  return { module: new WebAssembly.Module(b), memory: null };
+}
+const engine = engineModule(new Uint8Array(read(wasmPath, 'binary')));
 // Pointers above 2 GB arrive as negative numbers: pass them on as unsigned.
 const unsigned = (o) => {
   const r = {};
   for (const k of Object.keys(o)) { const f = o[k]; r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x))); }
   return r;
 };
-const instance = new WebAssembly.Instance(module, { env: unsigned(env), wasi_snapshot_preview1: unsigned(wasi) });
+env.host_wake = () => {};   // (one worker)
+env.host_yield = () => {};
+const envImports = unsigned(env);
+if (engine.memory) envImports.memory = engine.memory;
+const instance = new WebAssembly.Instance(engine.module, { env: envImports, wasi_snapshot_preview1: unsigned(wasi) });
 ex = instance.exports;
-mem = ex.memory;
+mem = engine.memory || ex.memory;
 table = ex.__indirect_function_table;
 ex._initialize();
 function withBytes(bytes, fn) {

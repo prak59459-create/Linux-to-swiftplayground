@@ -6,6 +6,7 @@
 //
 //   node Wasm/host/browser-test.cjs <rvemu> <engine.wasm> <disk.img> [page]
 // "page" runs the engine in the page instead of a worker (the fallback path).
+// CPUS=n boots n CPUs (one worker each).
 'use strict';
 const { chromium } = require('playwright');
 const { spawn } = require('child_process');
@@ -65,7 +66,7 @@ async function onMessage(m) {
       console.log('[test] engine host ready (' + m.mode + ')');
       const config = {
         memoryMB: 512, boot: 'uefi', disks: [path.resolve(disk)], nvram: path.join(work, 'nvram.bin'),
-        net: true, jitThreshold: 1000,
+        net: true, jitThreshold: 1000, cpus: Number(process.env.CPUS || 1),
       };
       if (display) config.display = display;
       await page.evaluate((c) => window.engineStart(c), config);

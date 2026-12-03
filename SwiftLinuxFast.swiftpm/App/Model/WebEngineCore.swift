@@ -44,6 +44,11 @@ class WebEngineCore: RemoteEngine {
     func transport(_ script: String) {}
     /// Tear the page down.
     func closeTransport() {}
+    /// The page is not cross-origin isolated (needed for several CPUs):
+    /// returns true when the subclass loads it again in a way that may be.
+    func reloadIsolated() -> Bool { return false }
+    /// The page loaded (sent "ready").
+    func pageReady() {}
 
     // MARK: - RemoteEngine
 
@@ -189,6 +194,10 @@ class WebEngineCore: RemoteEngine {
         guard !finished, let t = m["t"] as? String else { return }
         switch t {
         case "ready":
+            pageReady()
+            if let c = config, (c.cpus ?? 1) > 1, (WebEngineCore.number(m["isolated"]) ?? 0) == 0, reloadIsolated() {
+                return
+            }
             started = true
             guard let c = config, let data = try? JSONEncoder().encode(c), let json = String(data: data, encoding: .utf8) else {
                 fail("設定を送れません")

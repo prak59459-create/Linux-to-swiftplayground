@@ -62,6 +62,7 @@ enum CommandLibrary {
             cmd("接続テスト", "ping -c 3 10.0.2.2 && wget -q --spider https://dl-cdn.alpinelinux.org && echo インターネット接続OK", "wifi"),
             cmd("カーネルログ", "dmesg | tail -30", "doc.text"),
             cmd("サービス一覧", "rc-status", "list.dash"),
+            cmd("全CPUに負荷 (20秒, MIPS測定)", "n=$(nproc); echo \"${n}個のCPUで20秒間 sha256sum を動かします (MIPSの表示を見てください)\"; i=0; while [ $i -lt $n ]; do timeout 20 sha256sum /dev/zero & i=$((i+1)); done; wait; echo 終了", "speedometer"),
             cmd("ディスクを拡張", "resize-rootfs", "arrow.up.left.and.arrow.down.right"),
             cmd("再起動", "reboot", "arrow.clockwise"),
             cmd("シャットダウン", "poweroff", "power"),

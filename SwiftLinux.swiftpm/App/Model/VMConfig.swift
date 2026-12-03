@@ -43,7 +43,7 @@ enum VMEngineKind: String, Codable, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .auto: return "自動（JIT優先）"
-        case .jit: return "JIT（高速・1コア）"
+        case .jit: return "JIT（高速・マルチコア）"
         case .native: return "ネイティブ（マルチコア・共有フォルダ）"
         }
     }

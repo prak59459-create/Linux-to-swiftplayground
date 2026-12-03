@@ -467,7 +467,10 @@ extension Hart {
     }
 
     /// Drop write-TLB entries for a page so that stores to it take the slow path.
-    func purgeWriteTLB(_ page: UnsafeMutableRawPointer) {
+    /// `keepHost`: another hart's entries (its translated code may be reading
+    /// them right now): only the tag changes, so a racing store still lands
+    /// on the right page.
+    func purgeWriteTLB(_ page: UnsafeMutableRawPointer, keepHost: Bool = false) {
         let ppn = ramPageNumber(page)
         if ppn >= 0 {
             // Entries are only created by `storeSlow`, which marks the page.
@@ -482,7 +485,7 @@ extension Hart {
                 let e = base + i
                 if e.pointee.host == page {
                     e.pointee.tag = UInt64.max
-                    e.pointee.host = nil
+                    if !keepHost { e.pointee.host = nil }
                 }
                 i += 1
             }
@@ -566,6 +569,9 @@ extension Hart {
         #if JITPROFILE
         Hart.profile[write ? 501 : 500] &+= 1
         #endif
+        let vpn = va &>> 12
+        let e = write ? wEntry(va) : rEntry(va)
+        if tlbPromote(e, vpn) { return UInt(bitPattern: e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF)) }
         suppressFaults = true
         let pa = translate(va, write ? Hart.accStore : Hart.accLoad)
         suppressFaults = false
@@ -580,13 +586,13 @@ extension Hart {
             guard bus.isWritableRAM(p) else { return 0 }
             let ppn = ramPageNumber(page)
             if ppn >= 0 && (bus.codeFlags[ppn] & storeCheckMask) != 0 { return 0 }
-            let e = wEntry(va)
-            e.pointee.tag = va &>> 12
+            tlbDemote(e, vpn)
+            e.pointee.tag = vpn
             e.pointee.host = page
             if ppn >= 0 { noteWriteMapped(ppn) }
         } else {
-            let e = rEntry(va)
-            e.pointee.tag = va &>> 12
+            tlbDemote(e, vpn)
+            e.pointee.tag = vpn
             e.pointee.host = page
         }
         return UInt(bitPattern: hp)
@@ -628,7 +634,9 @@ extension Hart {
         let gens = jitGens!
         gens[2 * ppn] = bus.codeGen[ppn]
         gens[2 * ppn + 1] &+= 1      // epoch: pending translations become stale
-        bus.codeFlags[ppn] &= ~Hart.jitBit
+        // With several harts, others may still have translations of the page:
+        // the bit stays until a store or a device write clears it.
+        if !smp { bus.codeFlags[ppn] &= ~Hart.jitBit }
         clearJITCache()
     }
 
@@ -737,6 +745,19 @@ extension Hart {
 
     #if JITPROFILE
     /// Debugging: the JIT table state and instruction at a virtual address.
+    public func jitSlotCounts() -> String {
+        guard let tables = jitTables else { return "" }
+        var queued = 0, never = 0, translated = 0
+        for ppn in 0..<bus.ramPages {
+            guard let t = tables[ppn] else { continue }
+            for i in 0..<Decoder.slotsPerPage {
+                let v = t[i]
+                if v == Hart.jitQueued { queued += 1 } else if v == Hart.jitNever { never += 1 } else if v >= 0x8000_0000 { translated += 1 }
+            }
+        }
+        return "slots: queued \(queued), never \(never), translated \(translated); pending \(jitPending.count), in flight \(jitInFlight.count) modules"
+    }
+
     public func jitTableInfo(_ va: UInt64) -> String? {
         guard let cp = jitCodePage(va), let tables = jitTables, let t = tables[cp.ppn] else { return nil }
         let i = Int(va & 0xFFF) >> 1
@@ -759,10 +780,12 @@ extension Hart {
             return false
         }
         let vpn = pc &>> 12
-        let xe = s.pointee.xTLB! + Int(truncatingIfNeeded: vpn & Hart.tlbMask)
+        let xe = s.pointee.xTLB! + Hart.tlbIndex(vpn)
         var page: UnsafeMutableRawPointer
         if xe.pointee.tag == vpn, let h = xe.pointee.host {
             page = h
+        } else if tlbPromote(xe, vpn) {
+            page = xe.pointee.host!
         } else {
             guard let pa = translate(pc, Hart.accFetch) else { return false }
             if bus.isGate(pa) {
@@ -774,6 +797,7 @@ extension Hart {
                 return false
             }
             page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
+            tlbDemote(xe, vpn)
             xe.pointee.tag = vpn
             xe.pointee.host = page
         }

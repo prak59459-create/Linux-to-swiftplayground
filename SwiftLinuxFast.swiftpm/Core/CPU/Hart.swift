@@ -12,10 +12,17 @@ public final class Hart {
     public let s: UnsafeMutablePointer<HartState>
     public let bus: Bus
 
-    // Software TLB storage
+    // Software TLB storage. Each set of `tlbSize` entries is made of groups
+    // of two (two ways), chosen by the low bits of the virtual page number:
+    // fast paths look at the first entry of the group, misses at the second
+    // (see tlbPromote / tlbDemote). Two pages in use whose numbers share the
+    // low bits (a program and a library, say) do not keep evicting each other.
     static let tlbBits = 10
     static let tlbSize = 1 << tlbBits
-    static let tlbMask: UInt64 = UInt64(tlbSize - 1)
+    /// Index of the first entry of the group of virtual page `vpn`.
+    @inline(__always) static func tlbIndex(_ vpn: UInt64) -> Int {
+        return Int(truncatingIfNeeded: (vpn &<< 1) & UInt64(tlbSize - 2))
+    }
     static let dataSets = 7      // U, U+MXR, S, S+SUM, S+MXR, S+SUM+MXR, physical
     static let fetchSets = 3     // U, S, physical
     let tlb: UnsafeMutablePointer<TLBEntry>
@@ -235,11 +242,12 @@ public final class Hart {
     /// Invalidate translations of a single virtual page in all sets.
     public func flushTLBPage(_ va: UInt64) {
         let vpn = va &>> 12
-        let idx = Int(truncatingIfNeeded: vpn & Hart.tlbMask)
+        let idx = Hart.tlbIndex(vpn)
         let sets = Hart.dataSets * 2 + Hart.fetchSets
         for set in 0..<sets {
             let e = tlb + ((set << Hart.tlbBits) + idx)
             if e.pointee.tag == vpn { e.pointee.tag = UInt64.max; e.pointee.host = nil }
+            if e[1].tag == vpn { e[1].tag = UInt64.max; e[1].host = nil }
         }
         s.pointee.fetchBase = UInt64.max
         s.pointee.fetchHost = nil
@@ -248,11 +256,11 @@ public final class Hart {
     }
 
     /// Forget the jump cache entries of code in one virtual page (its mapping
-    /// changed). They all sit in one 2048-entry window of the cache.
+    /// changed). They all sit in one window of 2048 sets of the cache.
     func clearJITCache(page vpn: UInt64) {
         guard let c = jitCache else { return }
-        let start = Int(truncatingIfNeeded: (vpn << 11) & UInt64(JITCache.count - 1))
-        for i in start..<(start + min(2048, JITCache.count)) where (c[i].pc >> 12) == vpn {
+        let start = JITCache.set(vpn << 12)
+        for i in start..<(start + min(4096, JITCache.count)) where (c[i].pc >> 12) == vpn {
             c[i].pc = UInt64.max
         }
     }
@@ -408,11 +416,48 @@ public final class Hart {
     // MARK: - Data access (fast path + slow path)
 
     @inline(__always) func rEntry(_ va: UInt64) -> UnsafeMutablePointer<TLBEntry> {
-        return s.pointee.rTLB! + Int(truncatingIfNeeded: (va &>> 12) & 1023)
+        return s.pointee.rTLB! + Hart.tlbIndex(va &>> 12)
     }
 
     @inline(__always) func wEntry(_ va: UInt64) -> UnsafeMutablePointer<TLBEntry> {
-        return s.pointee.wTLB! + Int(truncatingIfNeeded: (va &>> 12) & 1023)
+        return s.pointee.wTLB! + Hart.tlbIndex(va &>> 12)
+    }
+
+    /// A miss in the first entry `e` of the group of page `vpn`: when the
+    /// second entry holds the page, swap the two (the page is in use) and
+    /// return true.
+    @inline(__always) func tlbPromote(_ e: UnsafeMutablePointer<TLBEntry>, _ vpn: UInt64) -> Bool {
+        guard e[1].tag == vpn, e[1].host != nil else { return false }
+        let t = e.pointee
+        e.pointee = e[1]
+        e[1] = t
+        return true
+    }
+
+    /// Before the first entry `e` of a group is filled for page `vpn`: keep
+    /// the page it holds in the second entry (whose page goes).
+    @inline(__always) func tlbDemote(_ e: UnsafeMutablePointer<TLBEntry>, _ vpn: UInt64) {
+        if e.pointee.tag != vpn && e.pointee.tag != UInt64.max { e[1] = e.pointee }
+    }
+
+    /// Load `size` bytes from host address `hp`.
+    @inline(__always) func loadHost(_ hp: UnsafeMutableRawPointer, _ size: Int) -> UInt64 {
+        switch size {
+        case 1: return UInt64(hp.load(as: UInt8.self))
+        case 2: return UInt64(hp.assumingMemoryBound(to: UInt16.self).pointee)
+        case 4: return UInt64(hp.assumingMemoryBound(to: UInt32.self).pointee)
+        default: return hp.assumingMemoryBound(to: UInt64.self).pointee
+        }
+    }
+
+    /// Store the low `size` bytes of `v` at host address `hp`.
+    @inline(__always) func storeHost(_ hp: UnsafeMutableRawPointer, _ size: Int, _ v: UInt64) {
+        switch size {
+        case 1: hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self)
+        case 2: hp.assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: v)
+        case 4: hp.assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: v)
+        default: hp.assumingMemoryBound(to: UInt64.self).pointee = v
+        }
     }
 
     public func load8(_ va: UInt64) -> UInt64? {
@@ -495,17 +540,15 @@ public final class Hart {
             }
             return v
         }
+        let vpn = va &>> 12
+        let e = rEntry(va)
+        if tlbPromote(e, vpn) { return loadHost(e.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF), size) }
         guard let pa = translate(va, Hart.accLoad) else { return nil }
         if let hp = bus.hostPointer(pa) {
-            let e = rEntry(va)
-            e.pointee.tag = va &>> 12
+            tlbDemote(e, vpn)
+            e.pointee.tag = vpn
             e.pointee.host = hp - Int(truncatingIfNeeded: pa & 0xFFF)
-            switch size {
-            case 1: return UInt64(hp.load(as: UInt8.self))
-            case 2: return UInt64(hp.assumingMemoryBound(to: UInt16.self).pointee)
-            case 4: return UInt64(hp.assumingMemoryBound(to: UInt32.self).pointee)
-            default: return hp.assumingMemoryBound(to: UInt64.self).pointee
-            }
+            return loadHost(hp, size)
         }
         s.pointee.breakBatch = true
         guard let v = bus.read(pa, size) else {
@@ -529,6 +572,12 @@ public final class Hart {
             }
             return true
         }
+        let vpn = va &>> 12
+        let we = wEntry(va)
+        if tlbPromote(we, vpn) {
+            storeHost(we.pointee.host! + Int(truncatingIfNeeded: va & 0xFFF), size, v)
+            return true
+        }
         guard let pa = translate(va, Hart.accStore) else { return false }
         if let hp = bus.hostPointer(pa), bus.isWritableRAM(pa) {
             let page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
@@ -539,17 +588,12 @@ public final class Hart {
                 cacheable = storeToCodePage(page, ppn, Int(truncatingIfNeeded: pa & 0xFFF), size)
             }
             if cacheable {
-                let e = wEntry(va)
-                e.pointee.tag = va &>> 12
-                e.pointee.host = page
+                tlbDemote(we, vpn)
+                we.pointee.tag = vpn
+                we.pointee.host = page
                 if ppn >= 0 { noteWriteMapped(ppn) }
             }
-            switch size {
-            case 1: hp.storeBytes(of: UInt8(truncatingIfNeeded: v), as: UInt8.self)
-            case 2: hp.assumingMemoryBound(to: UInt16.self).pointee = UInt16(truncatingIfNeeded: v)
-            case 4: hp.assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: v)
-            default: hp.assumingMemoryBound(to: UInt64.self).pointee = v
-            }
+            storeHost(hp, size, v)
             return true
         }
         s.pointee.breakBatch = true
@@ -567,10 +611,12 @@ public final class Hart {
     @inline(never) func fetchSlow() -> UInt32? {
         let pc = s.pointee.pc
         let vpn = pc &>> 12
-        let xe = s.pointee.xTLB! + Int(truncatingIfNeeded: vpn & Hart.tlbMask)
+        let xe = s.pointee.xTLB! + Hart.tlbIndex(vpn)
         var page: UnsafeMutableRawPointer
         if xe.pointee.tag == vpn, let h = xe.pointee.host {
             page = h
+        } else if tlbPromote(xe, vpn) {
+            page = xe.pointee.host!
         } else {
             guard let pa = translate(pc, Hart.accFetch) else { return nil }
             if bus.isGate(pa) {
@@ -582,6 +628,7 @@ public final class Hart {
                 return nil
             }
             page = hp - Int(truncatingIfNeeded: pa & 0xFFF)
+            tlbDemote(xe, vpn)
             xe.pointee.tag = vpn
             xe.pointee.host = page
         }

@@ -60,9 +60,40 @@ public struct JITCacheEntry {
     public var priv: UInt32 = 0
 }
 
+/// Sets of two entries, chosen by the pc; a pc may sit in either entry of its
+/// set, so two hot blocks whose addresses share a set (in a program and a
+/// library, say) do not keep evicting each other.
 enum JITCache {
-    static let bits = 12
-    static let count = 1 << bits
+    static let setBits = 12
+    static let sets = 1 << setBits
+    static let count = 2 * sets
+    /// Index of the first entry of the set of `pc`.
+    @inline(__always) static func set(_ pc: UInt64) -> Int {
+        return Int(truncatingIfNeeded: (pc &>> 1) & UInt64(sets - 1)) &<< 1
+    }
+}
+
+/// Several harts on several WebAssembly workers sharing one memory (the
+/// multi-core JIT engine). The Swift runtime and the memory allocator of the
+/// WebAssembly build are made for one thread, so Swift code runs under one
+/// global lock: a worker holds it while it runs Swift code and releases it
+/// while its hart runs translated code (see `BlockTranslator.dispatcherModule`).
+public enum WorkerSMP {
+    /// Control block in shared memory, nil with a single worker. Int32 words:
+    /// [0] the lock (0 free, 1 held, 2 held with waiters), [1] hart of the
+    /// worker holding it, [2, 3] the host's clock, [wakeIndex(k)] wake-up
+    /// counter of hart k, [wakeIndex(k) + 1...7] statistics: times the
+    /// translated code of hart k took the lock (all, after spinning, after
+    /// sleeping), calls of jit_tlb, jit_step and jit_fp, failed TLB fills.
+    nonisolated(unsafe) public static var control: UnsafeMutablePointer<Int32>? = nil
+    /// The memory is a shared WebAssembly memory: translated modules import it
+    /// as such, and FENCE becomes a host memory barrier.
+    nonisolated(unsafe) public static var sharedMemory = false
+    /// Bytes of the control block.
+    public static let controlSize = 64 * 10
+    /// Hart of the worker running Swift code now (0 with a single worker).
+    @inline(__always) public static var currentHart: Int { return control.map { Int($0[1]) } ?? 0 }
+    public static func wakeIndex(_ hart: Int) -> Int { return 16 * (hart + 1) }
 }
 
 /// Small WebAssembly binary writer.
@@ -280,6 +311,8 @@ struct BlockTranslator {
     let ctxXT: UInt32 = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.xTLB)!)
     let tlbHost: UInt32 = UInt32(MemoryLayout<TLBEntry>.offset(of: \TLBEntry.host)!)
     let tlbShift: Int32 = Int32(MemoryLayout<TLBEntry>.stride.trailingZeroBitCount)
+    /// Offset of the second entry of a TLB group from the first (see Hart.tlbIndex).
+    let tlbWay: UInt32 = UInt32(MemoryLayout<TLBEntry>.stride)
 
     var w = WasmWriter()
     /// Floating point: register file and mstatus addresses (see Source),
@@ -291,6 +324,8 @@ struct BlockTranslator {
     var writesFP = false
     var fflagsAddr: UInt32 = 0
     var frmAddr: UInt32 = 0
+    /// Address of the hart's HartState (see Source.state).
+    var stateAddr: UInt32 = 0
     /// f64 scratch locals (inline floating-point arithmetic), 0 = none.
     var lF64: UInt32 = 0
     var usesF64 = false
@@ -414,6 +449,9 @@ struct BlockTranslator {
         /// Addresses of fflags and frm (inline floating-point arithmetic).
         var fflags: UInt32 = 0
         var frm: UInt32 = 0
+        /// Address of the hart's HartState (privilege, envcfg and the LR/SC
+        /// reservation for atomics and cbo.zero translated inline), 0 = none.
+        var state: UInt32 = 0
         /// Loops inside the block (branches back to an earlier instruction)
         /// and calls translated again.
         var innerLoops = true
@@ -476,7 +514,10 @@ struct BlockTranslator {
              .addw, .addwC, .subw, .subwC, .sllw, .srlw, .sraw,
              .mul, .mulw, .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw,
              .sh1add, .sh2add, .sh3add, .adduw, .andn, .orn, .xnor, .min, .minu, .max, .maxu,
-             .clz, .ctz, .cpop, .sextb, .sexth, .zexth, .czeroeqz, .czeronez, .fence:
+             .clz, .ctz, .cpop, .sextb, .sexth, .zexth, .czeroeqz, .czeronez, .fence,
+             .rol, .ror, .rori, .rolw, .rorw, .roriw, .bclr, .bclri, .bext, .bexti, .binv, .binvi, .bset, .bseti,
+             .sh1adduw, .sh2adduw, .sh3adduw, .slliuw, .clzw, .ctzw, .cpopw, .orcb, .rev8,
+             .amow, .amod, .cbozero:
             return true
         default:
             return false
@@ -787,18 +828,23 @@ struct BlockTranslator {
         w.get(flag); w.op(W.i32eqz)
         w.op(W.if_); w.byte(W.void)
         loopDepth += 1
+        // The group of the page (Hart.tlbIndex): leave unless one of its two
+        // entries maps the page to the RAM page of the translation.
         w.get(L.lCtx); w.load(W.i32load, align: 2, offset: ctxXT)
-        w.get(L.lA); w.i64const(12); w.op(W.i64shrU)
-        w.op(W.i32wrap); w.i32const(1023); w.op(W.i32and)
+        w.get(L.lA); w.i64const(11); w.op(W.i64shrU)
+        w.op(W.i32wrap); w.i32const(Int32(Hart.tlbSize - 2)); w.op(W.i32and)
         w.i32const(tlbShift); w.op(W.i32shl)
         w.op(W.i32add)
-        w.tee(L.lHost)
-        w.load(W.i64load, align: 3, offset: 0)
-        w.get(L.lA); w.i64const(12); w.op(W.i64shrU)
-        w.op(W.i64ne)
-        w.get(L.lHost); w.load(W.i32load, align: 2, offset: tlbHost)
-        w.i32const(Int32(bitPattern: g.host)); w.op(W.i32ne)
-        w.op(W.i32or)
+        w.set(L.lHost)
+        for way in [UInt32(0), tlbWay] {
+            w.get(L.lHost); w.load(W.i64load, align: 3, offset: way)
+            w.get(L.lA); w.i64const(12); w.op(W.i64shrU)
+            w.op(W.i64ne)
+            w.get(L.lHost); w.load(W.i32load, align: 2, offset: way + tlbHost)
+            w.i32const(Int32(bitPattern: g.host)); w.op(W.i32ne)
+            w.op(W.i32or)
+        }
+        w.op(W.i32and)
         w.i32const(Int32(bitPattern: g.genAddress)); w.load(W.i32load, align: 2, offset: 0)
         w.i32const(Int32(bitPattern: g.gen)); w.op(W.i32ne)
         w.op(W.i32or)
@@ -850,6 +896,7 @@ struct BlockTranslator {
         t.mstatusAddr = src.mstatus
         t.fflagsAddr = src.fflags
         t.frmAddr = src.frm
+        t.stateAddr = src.state
         let startPage = src.startVA >> 12
         var off: Int32 = 0
         // Virtual address of offset 0 for the current part of the block.
@@ -926,6 +973,9 @@ struct BlockTranslator {
                     t.nativeFP = true
                     t.writesFP = true
                     t.usesF64 = true
+                } else if fp == 2 && src.fflags != 0 && inlineConvert(d) {
+                    t.nativeFP = true
+                    t.writesFP = true
                 }
             }
             t.insts.append((d, off))
@@ -1245,6 +1295,18 @@ struct BlockTranslator {
     /// A module with translated blocks as functions "f0", "f1"... of type
     /// (JITContext*) -> instructions executed, importing env.memory and
     /// env.jit_tlb (TLB fills, see `Hart.jitTLBFill`).
+    /// Import of the emulator's memory ("env" "memory"): shared with several workers.
+    static func memoryImport(_ imp: inout WasmWriter) {
+        imp.u32(3); imp.bytes += Array("env".utf8)
+        imp.u32(6); imp.bytes += Array("memory".utf8)
+        imp.byte(0x02)
+        if WorkerSMP.sharedMemory {
+            imp.byte(0x03); imp.u32(0); imp.u32(65536)
+        } else {
+            imp.byte(0x00); imp.u32(0)
+        }
+    }
+
     static func batchModule(_ bodies: [[UInt8]]) -> [UInt8] {
         var m = WasmWriter()
         m.bytes = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
@@ -1253,9 +1315,7 @@ struct BlockTranslator {
         m.section(1, [0x02] + BlockTranslator.blockType + [0x60, 0x04, W.i64, W.i32, W.i32, W.i32, 0x01, W.i32])
         var imp = WasmWriter()
         imp.u32(4)
-        imp.u32(3); imp.bytes += Array("env".utf8)
-        imp.u32(6); imp.bytes += Array("memory".utf8)
-        imp.byte(0x02); imp.byte(0x00); imp.u32(0)
+        memoryImport(&imp)
         for name in ["jit_tlb", "jit_step", "jit_fp"] {      // functions 0, 1, 2
             imp.u32(3); imp.bytes += Array("env".utf8)
             imp.u32(UInt32(name.utf8.count)); imp.bytes += Array(name.utf8)
@@ -1379,7 +1439,7 @@ struct BlockTranslator {
 
     /// The dispatcher: runs translated blocks back to back while the jump cache
     /// knows the next pc. (JITContext*) -> instructions executed.
-    static func dispatcherModule() -> [UInt8] {
+    static func dispatcherModule(hart: Int = 0) -> [UInt8] {
         let ctxBudget = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.budget)!)
         let ctxPC = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.pc)!)
         let ctxPriv = UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.priv)!)
@@ -1394,6 +1454,9 @@ struct BlockTranslator {
         // locals: 0 ctx | i32: 1 total, 2 limit, 3 entry, 4 n, 6 x, 7 read TLB,
         // 8 write TLB, 9 priv, 10 cache | i64: 5 pc
         var w = WasmWriter()
+        let smp = WorkerSMP.control
+        // With several workers: functions 3 dispatcher, 4 lock, 5 unlock (see below).
+        if smp != nil { w.op(0x10); w.u32(5) }     // translated code runs without the lock
         w.get(0); w.load(W.i32load, align: 2, offset: ctxBudget); w.set(2)
         w.get(0); w.load(W.i64load, align: 3, offset: ctxPC); w.set(5)
         w.get(0); w.load(W.i32load, align: 2, offset: ctxX); w.set(6)
@@ -1401,19 +1464,6 @@ struct BlockTranslator {
         w.get(0); w.load(W.i32load, align: 2, offset: ctxW); w.set(8)
         w.get(0); w.load(W.i32load, align: 2, offset: ctxPriv); w.set(9)
         w.get(0); w.load(W.i32load, align: 2, offset: ctxCache); w.set(10)
-        w.op(W.block); w.byte(W.void)
-        w.op(W.loop); w.byte(W.void)
-        // entry = cache + ((pc >> 1) & mask) << shift
-        w.get(10)
-        w.get(5); w.i64const(1); w.op(W.i64shrU); w.op(W.i32wrap)
-        w.i32const(Int32(JITCache.count - 1)); w.op(W.i32and)
-        w.i32const(eShift); w.op(W.i32shl)
-        w.op(W.i32add)
-        w.tee(3)
-        // miss unless entry.pc == pc && entry.priv == priv
-        w.load(W.i64load, align: 3, offset: 0); w.get(5); w.op(W.i64ne)
-        w.get(3); w.load(W.i32load, align: 2, offset: ePriv); w.get(9); w.op(W.i32ne)
-        w.op(W.i32or)
         #if JITPROFILE
         // Count why the dispatcher returns (exitStats[10...13]).
         func count(_ k: UInt32, _ w: inout WasmWriter) {
@@ -1423,10 +1473,33 @@ struct BlockTranslator {
             w.load(W.i64load, align: 3, offset: 8 * k); w.i64const(1); w.op(W.i64add)
             w.store(W.i64store, align: 3, offset: 8 * k)
         }
-        w.op(W.if_); w.byte(W.void); count(10, &w); w.op(W.br); w.u32(2); w.op(W.end)
-        #else
-        w.op(W.brIf); w.u32(1)
         #endif
+        // Leaves the i32 "entry 3 is not pc's" (entry.pc != pc || entry.priv != priv).
+        func differs(_ w: inout WasmWriter) {
+            w.get(3); w.load(W.i64load, align: 3, offset: 0); w.get(5); w.op(W.i64ne)
+            w.get(3); w.load(W.i32load, align: 2, offset: ePriv); w.get(9); w.op(W.i32ne)
+            w.op(W.i32or)
+        }
+        w.op(W.block); w.byte(W.void)
+        w.op(W.loop); w.byte(W.void)
+        // entry = cache + ((pc >> 1) & (sets - 1)) << (shift + 1): the first of its set
+        w.get(10)
+        w.get(5); w.i64const(1); w.op(W.i64shrU); w.op(W.i32wrap)
+        w.i32const(Int32(JITCache.sets - 1)); w.op(W.i32and)
+        w.i32const(eShift + 1); w.op(W.i32shl)
+        w.op(W.i32add)
+        w.set(3)
+        differs(&w)
+        w.op(W.if_); w.byte(W.void)
+        // Not the first entry: the second, or a miss.
+        w.get(3); w.i32const(Int32(MemoryLayout<JITCacheEntry>.stride)); w.op(W.i32add); w.set(3)
+        differs(&w)
+        #if JITPROFILE
+        w.op(W.if_); w.byte(W.void); count(10, &w); w.op(W.br); w.u32(3); w.op(W.end)
+        #else
+        w.op(W.brIf); w.u32(2)
+        #endif
+        w.op(W.end)
         // (n, pc) = call_indirect(entry.fn)(ctx, x, rTLB, wTLB, limit - total, pc)
         w.get(0); w.get(6); w.get(7); w.get(8)
         w.get(2); w.get(1); w.op(W.i32sub)
@@ -1459,34 +1532,144 @@ struct BlockTranslator {
         w.op(W.end)                             // loop
         w.op(W.end)                             // block
         w.get(0); w.get(5); w.store(W.i64store, align: 3, offset: ctxPC)
+        if smp != nil { w.op(0x10); w.u32(4) }     // back to Swift: take the lock
         w.get(1)
         w.op(W.end)
 
         var m = WasmWriter()
         m.bytes = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
-        // type 0: blocks; type 1: the dispatcher (JITContext*) -> instructions run
-        m.section(1, [0x02] + blockType + [0x60, 0x01, W.i32, 0x01, W.i32])
-        var imp = WasmWriter()
-        imp.u32(2)
-        imp.u32(3); imp.bytes += Array("env".utf8)
-        imp.u32(6); imp.bytes += Array("memory".utf8)
-        imp.byte(0x02); imp.byte(0x00); imp.u32(0)
-        imp.u32(3); imp.bytes += Array("env".utf8)
-        imp.u32(5); imp.bytes += Array("table".utf8)
-        imp.byte(0x01); imp.byte(0x70); imp.byte(0x00); imp.u32(0)   // funcref table, min 0
-        m.section(2, imp.bytes)
-        m.section(3, [0x01, 0x01])
-        m.section(7, [0x01, 0x02, 0x66, 0x30, 0x00, 0x00])    // export "f0"
         var body = WasmWriter()
         body.u32(3)
         body.u32(4); body.byte(W.i32)
         body.u32(1); body.byte(W.i64)
         body.u32(5); body.byte(W.i32)
         body.bytes += w.bytes
+        guard let control = smp else {
+            // type 0: blocks; type 1: the dispatcher (JITContext*) -> instructions run
+            m.section(1, [0x02] + blockType + [0x60, 0x01, W.i32, 0x01, W.i32])
+            var imp = WasmWriter()
+            imp.u32(2)
+            memoryImport(&imp)
+            imp.u32(3); imp.bytes += Array("env".utf8)
+            imp.u32(5); imp.bytes += Array("table".utf8)
+            imp.byte(0x01); imp.byte(0x70); imp.byte(0x00); imp.u32(0)   // funcref table, min 0
+            m.section(2, imp.bytes)
+            m.section(3, [0x01, 0x01])
+            m.section(7, [0x01, 0x02, 0x66, 0x30, 0x00, 0x00])    // export "f0"
+            var code = WasmWriter()
+            code.u32(1)
+            code.u32(UInt32(body.bytes.count))
+            code.bytes += body.bytes
+            m.section(10, code.bytes)
+            return m.bytes
+        }
+        // Several workers: the module also holds the global lock (see WorkerSMP)
+        // and wrappers of jit_tlb, jit_step and jit_fp that take it around the
+        // call, for the translated blocks of this worker.
+        // Types: 0 blocks, 1 dispatcher, 2 helpers (i64, i32, i32, i32) -> i32, 3 () -> ().
+        m.section(1, [0x04] + blockType + [0x60, 0x01, W.i32, 0x01, W.i32,
+                                           0x60, 0x04, W.i64, W.i32, W.i32, W.i32, 0x01, W.i32,
+                                           0x60, 0x00, 0x00])
+        var imp = WasmWriter()
+        imp.u32(5)
+        memoryImport(&imp)
+        imp.u32(3); imp.bytes += Array("env".utf8)
+        imp.u32(5); imp.bytes += Array("table".utf8)
+        imp.byte(0x01); imp.byte(0x70); imp.byte(0x00); imp.u32(0)
+        for name in ["jit_tlb", "jit_step", "jit_fp"] {      // functions 0, 1, 2: the emulator's
+            imp.u32(3); imp.bytes += Array("env".utf8)
+            imp.u32(UInt32(name.utf8.count)); imp.bytes += Array(name.utf8)
+            imp.byte(0x00); imp.u32(2)
+        }
+        m.section(2, imp.bytes)
+        // 3 dispatcher, 4 lock, 5 unlock, 6...8 wrappers
+        m.section(3, [0x06, 0x01, 0x03, 0x03, 0x02, 0x02, 0x02])
+        var exp = WasmWriter()
+        exp.u32(4)
+        for (name, fn) in [("f0", 3), ("w_tlb", 6), ("w_step", 7), ("w_fp", 8)] {
+            exp.u32(UInt32(name.utf8.count)); exp.bytes += Array(name.utf8)
+            exp.byte(0x00); exp.u32(UInt32(fn))
+        }
+        m.section(7, exp.bytes)
+        let gil = Int32(bitPattern: UInt32(truncatingIfNeeded: UInt(bitPattern: control)))
+        let owner = gil &+ 4
+        // lock: compare-and-swap 0 -> 1; spin a while; then mark it contended (2) and sleep.
+        var lk = WasmWriter()
+        lk.u32(1); lk.u32(1); lk.byte(W.i32)                       // local 0: spins
+        // Statistics (see WorkerSMP.control), counted holding the lock.
+        let stats = gil &+ Int32(4 * WorkerSMP.wakeIndex(hart))
+        func acquired(_ w: inout WasmWriter, _ kind: Int) {
+            w.i32const(owner); w.i32const(Int32(hart)); w.op(0xFE); w.u32(0x17); w.u32(2); w.u32(0)   // i32.atomic.store
+            for k in 1...kind {
+                w.i32const(stats); w.i32const(stats); w.load(W.i32load, align: 2, offset: UInt32(4 * k))
+                w.i32const(1); w.op(W.i32add); w.store(W.i32store, align: 2, offset: UInt32(4 * k))
+            }
+            w.op(W.ret)
+        }
+        lk.i32const(gil); lk.i32const(0); lk.i32const(1)
+        lk.op(0xFE); lk.u32(0x48); lk.u32(2); lk.u32(0)            // i32.atomic.rmw.cmpxchg
+        lk.op(W.i32eqz); lk.op(W.if_); lk.byte(W.void); acquired(&lk, 1); lk.op(W.end)
+        lk.i32const(20000); lk.set(0)
+        lk.op(W.loop); lk.byte(W.void)
+        lk.i32const(gil); lk.op(0xFE); lk.u32(0x10); lk.u32(2); lk.u32(0)   // i32.atomic.load
+        lk.op(W.i32eqz)
+        lk.op(W.if_); lk.byte(W.void)
+        lk.i32const(gil); lk.i32const(0); lk.i32const(1)
+        lk.op(0xFE); lk.u32(0x48); lk.u32(2); lk.u32(0)
+        lk.op(W.i32eqz); lk.op(W.if_); lk.byte(W.void); acquired(&lk, 2); lk.op(W.end)
+        lk.op(W.end)
+        lk.get(0); lk.i32const(1); lk.op(W.i32sub); lk.tee(0)
+        lk.op(W.brIf); lk.u32(0)
+        lk.op(W.end)
+        lk.op(W.loop); lk.byte(W.void)
+        lk.i32const(gil); lk.i32const(2)
+        lk.op(0xFE); lk.u32(0x41); lk.u32(2); lk.u32(0)            // i32.atomic.rmw.xchg
+        lk.op(W.i32eqz); lk.op(W.if_); lk.byte(W.void); acquired(&lk, 3); lk.op(W.end)
+        lk.i32const(gil); lk.i32const(2); lk.i64const(-1)
+        lk.op(0xFE); lk.u32(0x01); lk.u32(2); lk.u32(0)            // memory.atomic.wait32
+        lk.op(W.drop)
+        lk.op(W.br); lk.u32(0)
+        lk.op(W.end)
+        lk.op(W.end)
+        // unlock: 1 -> 0; if it was 2 (waiters), set 0 and wake one.
+        var ul = WasmWriter()
+        ul.u32(0)
+        ul.i32const(gil); ul.i32const(1)
+        ul.op(0xFE); ul.u32(0x25); ul.u32(2); ul.u32(0)            // i32.atomic.rmw.sub
+        ul.i32const(1); ul.op(W.i32ne)
+        ul.op(W.if_); ul.byte(W.void)
+        ul.i32const(gil); ul.i32const(0); ul.op(0xFE); ul.u32(0x17); ul.u32(2); ul.u32(0)
+        ul.i32const(gil); ul.i32const(1); ul.op(0xFE); ul.u32(0x00); ul.u32(2); ul.u32(0)   // memory.atomic.notify
+        ul.op(W.drop)
+        ul.op(W.end)
+        ul.op(W.end)
         var code = WasmWriter()
-        code.u32(1)
-        code.u32(UInt32(body.bytes.count))
-        code.bytes += body.bytes
+        code.u32(6)
+        code.u32(UInt32(body.bytes.count)); code.bytes += body.bytes
+        code.u32(UInt32(lk.bytes.count)); code.bytes += lk.bytes
+        code.u32(UInt32(ul.bytes.count)); code.bytes += ul.bytes
+        for fn in 0..<3 {
+            var wr = WasmWriter()
+            wr.u32(1); wr.u32(1); wr.byte(W.i32)                   // local 4: result
+            wr.op(0x10); wr.u32(4)
+            wr.i32const(stats); wr.i32const(stats); wr.load(W.i32load, align: 2, offset: UInt32(16 + 4 * fn))
+            wr.i32const(1); wr.op(W.i32add); wr.store(W.i32store, align: 2, offset: UInt32(16 + 4 * fn))
+            wr.get(0); wr.get(1); wr.get(2); wr.get(3)
+            wr.op(0x10); wr.u32(UInt32(fn))
+            wr.set(4)
+            if fn == 0 {
+                // TLB fills that failed (page fault, MMIO, store to a code page).
+                wr.get(4); wr.op(W.i32eqz)
+                wr.op(W.if_); wr.byte(W.void)
+                wr.i32const(stats); wr.i32const(stats); wr.load(W.i32load, align: 2, offset: 28)
+                wr.i32const(1); wr.op(W.i32add); wr.store(W.i32store, align: 2, offset: 28)
+                wr.op(W.end)
+            }
+            wr.op(0x10); wr.u32(5)
+            wr.get(4)
+            wr.op(W.end)
+            code.u32(UInt32(wr.bytes.count)); code.bytes += wr.bytes
+        }
         m.section(10, code.bytes)
         return m.bytes
     }
@@ -1650,10 +1833,11 @@ struct BlockTranslator {
             loopDepth -= 1
             w.op(W.end)
         }
-        // entry = tlb + ((addr >> 12) & 1023) << shift
+        // entry = tlb + (((addr >> 11) & (size - 2)) << shift): the first of
+        // the page's group (Hart.tlbIndex)
         w.get(write ? L.lWT : L.lRT)
-        w.get(L.lAddr); w.i64const(12); w.op(W.i64shrU)
-        w.op(W.i32wrap); w.i32const(1023); w.op(W.i32and)
+        w.get(L.lAddr); w.i64const(11); w.op(W.i64shrU)
+        w.op(W.i32wrap); w.i32const(Int32(Hart.tlbSize - 2)); w.op(W.i32and)
         w.i32const(tlbShift); w.op(W.i32shl)
         w.op(W.i32add)
         w.tee(L.lHost)
@@ -1662,6 +1846,17 @@ struct BlockTranslator {
         w.op(W.i64ne)
         w.op(W.if_); w.byte(W.void)
         loopDepth += 1
+        // Not the first entry: the second one?
+        w.get(L.lHost); w.load(W.i64load, align: 3, offset: tlbWay)
+        w.get(L.lAddr); w.i64const(12); w.op(W.i64shrU)
+        w.op(W.i64eq)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
+        w.get(L.lHost); w.load(W.i32load, align: 2, offset: tlbWay + tlbHost)
+        w.get(L.lAddr); w.op(W.i32wrap); w.i32const(0xFFF); w.op(W.i32and)
+        w.op(W.i32add)
+        w.set(L.lHost)
+        w.op(W.else_)
         // Miss: let the emulator fill the entry; leave if it cannot.
         w.get(L.lAddr); w.i32const(write ? 1 : 0); w.i32const(0); w.i32const(0)
         w.op(0x10); w.u32(0)                   // call $jit_tlb
@@ -1673,6 +1868,8 @@ struct BlockTranslator {
         exitAt(index, pcOffset: off)
         loopDepth -= 1
         w.op(W.end)
+        w.op(W.end)
+        loopDepth -= 1
         loopDepth -= 1
         w.op(W.else_)
         // host = entry.host + (addr & 0xFFF)
@@ -1831,6 +2028,50 @@ struct BlockTranslator {
         }
     }
 
+    /// fcvt.d.w / fcvt.d.wu / fcvt.d.l / fcvt.d.lu with a valid static
+    /// rounding mode (or the dynamic one): translated inline by emitConvert.
+    static func inlineConvert(_ d: DInst) -> Bool {
+        guard d.op == .legacy, d.len == 4, d.raw & 0x7F == 0x53, d.raw >> 25 == 0x69 else { return false }
+        let rm = (d.raw >> 12) & 7
+        return (d.raw >> 20) & 31 <= 3 && rm != 5 && rm != 6
+    }
+
+    /// Integer to double conversions that are exact (all 32-bit values,
+    /// 64-bit ones within ±2^53): the rounding mode does not matter and no
+    /// flag is raised. Others go through Hart.jitFP.
+    mutating func emitConvert(_ d: DInst, index: Int, off: Int32) {
+        let rs1 = Int((d.raw >> 15) & 31), rd = Int((d.raw >> 7) & 31)
+        let kind = (d.raw >> 20) & 31          // 0 w, 1 wu, 2 l, 3 lu
+        w.op(W.block); w.byte(W.void)          // $done
+        w.op(W.block); w.byte(W.void)          // $slow
+        if (d.raw >> 12) & 7 == 7 {
+            // Dynamic rounding mode: frm must hold a valid one.
+            w.i32const(0); w.load(W.i64load, align: 3, offset: frmAddr); w.i64const(5); w.op(W.i64geU)
+            w.op(W.brIf); w.u32(0)
+        }
+        if kind >= 2 {
+            readReg(rs1)
+            if kind == 2 { w.i64const(1 << 53); w.op(W.i64add) }
+            w.i64const(kind == 2 ? 1 << 54 : 1 << 53); w.op(W.i64gtU)
+            w.op(W.brIf); w.u32(0)
+        }
+        w.i32const(0)
+        readReg(rs1)
+        switch kind {
+        case 0: w.op(W.i32wrap); w.op(0xB7)    // f64.convert_i32_s
+        case 1: w.op(W.i32wrap); w.op(0xB8)    // f64.convert_i32_u
+        case 2: w.op(0xB9)                      // f64.convert_i64_s
+        default: w.op(0xBA)                     // f64.convert_i64_u
+        }
+        w.op(0xBD); storeF(rd)                  // i64.reinterpret_f64
+        w.op(W.br); w.u32(1)                   // $done
+        w.op(W.end)                            // $slow
+        loopDepth += 1
+        fpStep(d, index: index, off: off)
+        loopDepth -= 1
+        w.op(W.end)                            // $done
+    }
+
     mutating func f64const(_ v: Double) {
         w.op(0x44)
         var b = v.bitPattern
@@ -1868,6 +2109,34 @@ struct BlockTranslator {
         w.set(pe)
     }
 
+    /// Pushes 1 when the f64 in local l is finite (not infinity or NaN).
+    mutating func isFinite(_ l: UInt32) {
+        w.get(l); w.op(0xBD); w.i64const(0x7FF0_0000_0000_0000); w.op(W.i64and)
+        w.i64const(0x7FF0_0000_0000_0000); w.op(W.i64ne)
+    }
+
+    /// Pushes 1 when the f64 in local l is +0 or -0.
+    mutating func isZero(_ l: UInt32) {
+        w.get(l); w.op(0xBD); w.i64const(Int64.max); w.op(W.i64and); w.op(W.i64eqz)
+    }
+
+    /// Inside emitArith's $slow block: when a or b is zero and the other
+    /// finite (and the addend finite), the product is an exact zero and the
+    /// result a * b (+ c) is exact: store it to rd and leave to $done.
+    mutating func zeroProduct(_ a: UInt32, _ b: UInt32, addend c: UInt32?, rd: Int) {
+        isZero(a); isFinite(b); w.op(W.i32and)
+        isZero(b); isFinite(a); w.op(W.i32and)
+        w.op(W.i32or)
+        if let c = c { isFinite(c); w.op(W.i32and) }
+        w.op(W.if_); w.byte(W.void)
+        w.i32const(0)
+        w.get(a); w.get(b); w.op(0xA2)                                          // f64.mul (exact ±0)
+        if let c = c { w.get(c); w.op(0xA0) }                                  // f64.add
+        w.op(0xBD); storeF(rd)
+        w.op(W.br); w.u32(2)                                                    // $done
+        w.op(W.end)
+    }
+
     /// fflags |= NX when the f64 in local l is not zero.
     mutating func inexactIf(_ l: UInt32) {
         w.get(l); f64const(0); w.op(0x62)                                       // f64.ne
@@ -1903,6 +2172,7 @@ struct BlockTranslator {
             w.get(B); w.get(T); w.op(0xA1); w.op(0xA0); w.set(E)
             inexactIf(E)
         case .fmuld:
+            zeroProduct(A, B, addend: nil, rd: Int(d.rd))
             exponentCheck(A, lo: 1023 - 449, span: 898, depth: 0)
             exponentCheck(B, lo: 1023 - 449, span: 898, depth: 0)
             exactProduct(A, B, p: R, pe: PE, t: T)
@@ -1911,6 +2181,7 @@ struct BlockTranslator {
             readFD(Int(d.aux)); w.set(C)
             if d.op == .fnmsubd || d.op == .fnmaddd { w.get(A); w.op(0x9A); w.set(A) }
             if d.op == .fmsubd || d.op == .fnmaddd { w.get(C); w.op(0x9A); w.set(C) }
+            zeroProduct(A, B, addend: C, rd: Int(d.rd))
             exponentCheck(A, lo: 1023 - 449, span: 898, depth: 0)
             exponentCheck(B, lo: 1023 - 449, span: 898, depth: 0)
             // c must be zero or in range
@@ -2034,6 +2305,7 @@ struct BlockTranslator {
             w.get(BlockTranslator.lPC); w.i64const(Int64(off) + 2); w.op(W.i64add); w.set(BlockTranslator.lA)
             crossGuard(g, count: index, exitOffset: off)
         }
+        if d.op == .legacy && (loadReservedStoreConditional(d, index: cnt, off: off) || inlineCSR(d, index: cnt, off: off)) { return }
         if !BlockTranslator.supported(d.op) {
             let fp = fRegs != 0 ? BlockTranslator.fpKind(d) : 0
             if fp == 1 {
@@ -2041,6 +2313,8 @@ struct BlockTranslator {
             } else if fp == 2 {
                 if usesF64 && BlockTranslator.inlineArith(d) {
                     emitArith(d, index: cnt, off: off)
+                } else if nativeFP && fflagsAddr != 0 && BlockTranslator.inlineConvert(d) {
+                    emitConvert(d, index: cnt, off: off)
                 } else {
                     fpStep(d, index: cnt, off: off)
                 }
@@ -2207,10 +2481,282 @@ struct BlockTranslator {
             w.op(W.i32eqz)
             w.op(W.select)
             writeReg(rd)
+        case .rol, .ror:
+            readReg(Int(d.rs1)); readReg(Int(d.rs2)); w.op(d.op == .rol ? W.i64rotl : W.i64rotr); writeReg(rd)
+        case .rori:
+            readReg(Int(d.rs1)); w.i64const(Int64(d.imm & 63)); w.op(W.i64rotr); writeReg(rd)
+        case .rolw, .rorw, .roriw:
+            readReg(Int(d.rs1)); w.op(W.i32wrap)
+            if d.op == .roriw { w.i32const(d.imm & 31) } else { readReg(Int(d.rs2)); w.op(W.i32wrap) }
+            w.op(d.op == .rolw ? W.i32rotl : W.i32rotr); w.op(W.i64extendS); writeReg(rd)
+        case .bclr, .bset, .binv, .bclri, .bseti, .binvi:
+            readReg(Int(d.rs1))
+            w.i64const(1)
+            switch d.op {
+            case .bclr, .bset, .binv: readReg(Int(d.rs2))
+            default: w.i64const(Int64(d.imm & 63))
+            }
+            w.op(W.i64shl)
+            switch d.op {
+            case .bclr, .bclri: w.i64const(-1); w.op(W.i64xor); w.op(W.i64and)
+            case .bset, .bseti: w.op(W.i64or)
+            default: w.op(W.i64xor)
+            }
+            writeReg(rd)
+        case .bext, .bexti:
+            readReg(Int(d.rs1))
+            if d.op == .bext { readReg(Int(d.rs2)) } else { w.i64const(Int64(d.imm & 63)) }
+            w.op(W.i64shrU); w.i64const(1); w.op(W.i64and); writeReg(rd)
+        case .sh1adduw, .sh2adduw, .sh3adduw:
+            readReg(Int(d.rs1)); w.i64const(0xFFFF_FFFF); w.op(W.i64and)
+            w.i64const(d.op == .sh1adduw ? 1 : (d.op == .sh2adduw ? 2 : 3)); w.op(W.i64shl)
+            readReg(Int(d.rs2)); w.op(W.i64add); writeReg(rd)
+        case .slliuw:
+            readReg(Int(d.rs1)); w.i64const(0xFFFF_FFFF); w.op(W.i64and)
+            w.i64const(Int64(d.imm & 63)); w.op(W.i64shl); writeReg(rd)
+        case .clzw, .ctzw, .cpopw:
+            readReg(Int(d.rs1)); w.op(W.i32wrap)
+            w.op(d.op == .clzw ? W.i32clz : (d.op == .ctzw ? W.i32ctz : W.i32popcnt))
+            w.op(W.i64extendU); writeReg(rd)
+        case .orcb:
+            // Bit 7 of each byte = byte != 0 (no carries between bytes), then
+            // spread it over the byte.
+            readReg(Int(d.rs1)); w.i64const(0x7F7F_7F7F_7F7F_7F7F); w.op(W.i64and)
+            w.i64const(0x7F7F_7F7F_7F7F_7F7F); w.op(W.i64add)
+            readReg(Int(d.rs1)); w.op(W.i64or)
+            w.i64const(Int64(bitPattern: 0x8080_8080_8080_8080)); w.op(W.i64and)
+            w.i64const(7); w.op(W.i64shrU); w.i64const(0xFF); w.op(W.i64mul)
+            writeReg(rd)
+        case .rev8:
+            let A = BlockTranslator.lA
+            readReg(Int(d.rs1)); w.set(A)
+            w.get(A); w.i64const(8); w.op(W.i64shrU); w.i64const(0x00FF_00FF_00FF_00FF); w.op(W.i64and)
+            w.get(A); w.i64const(0x00FF_00FF_00FF_00FF); w.op(W.i64and); w.i64const(8); w.op(W.i64shl)
+            w.op(W.i64or); w.set(A)
+            w.get(A); w.i64const(16); w.op(W.i64shrU); w.i64const(0x0000_FFFF_0000_FFFF); w.op(W.i64and)
+            w.get(A); w.i64const(0x0000_FFFF_0000_FFFF); w.op(W.i64and); w.i64const(16); w.op(W.i64shl)
+            w.op(W.i64or)
+            w.i64const(32); w.op(W.i64rotr)
+            writeReg(rd)
+        case .amow, .amod:
+            atomicRMW(d, index: cnt, off: off)
+        case .cbozero:
+            cboZero(d, index: cnt, off: off)
         case .fence:
-            break
+            // Other workers' harts share the memory: a host memory barrier.
+            if WorkerSMP.sharedMemory { w.op(0xFE); w.u32(0x03); w.byte(0x00) }
         default:
             break
         }
+    }
+
+    // MARK: Atomics and cache blocks
+
+    /// Address of a HartState field (see Source.state).
+    func stateField(_ field: PartialKeyPath<HartState>) -> UInt32 {
+        return stateAddr &+ UInt32(MemoryLayout<HartState>.offset(of: field)!)
+    }
+
+    /// The address of an atomic access (x[rs1]) into lAddr, its host address
+    /// into lHost; leaves the block before the instruction when it is
+    /// misaligned or the page is not mapped for it (the interpreter raises
+    /// the exception).
+    mutating func atomicAddress(rs1: Int, size: Int, write: Bool, index: Int, off: Int32) {
+        let L = BlockTranslator.self
+        readReg(rs1); w.set(L.lAddr)
+        w.get(L.lAddr); w.op(W.i32wrap); w.i32const(Int32(size - 1)); w.op(W.i32and)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
+        exitKind = 7
+        exitAt(index, pcOffset: off)
+        loopDepth -= 1
+        w.op(W.end)
+        tlbLookup(write: write, size: size, index: index, off: off)
+    }
+
+    /// AMOSWAP / AMOADD / AMOXOR / AMOAND / AMOOR as WebAssembly atomics
+    /// (sequentially consistent, so also for .aq / .rl); the others through jitStep.
+    mutating func atomicRMW(_ d: DInst, index: Int, off: Int32) {
+        let L = BlockTranslator.self
+        let wide = d.op == .amod
+        let op: UInt32
+        switch d.aux {
+        case 0x00: op = 0x1E          // i32.atomic.rmw.add (+1: i64)
+        case 0x01: op = 0x41          // xchg
+        case 0x04: op = 0x3A          // xor
+        case 0x08: op = 0x33          // or
+        case 0x0C: op = 0x2C          // and
+        default:
+            helperStep(d, index: index, off: off)
+            return
+        }
+        atomicAddress(rs1: Int(d.rs1), size: wide ? 8 : 4, write: true, index: index, off: off)
+        w.get(L.lHost)
+        readReg(Int(d.rs2))
+        if !wide { w.op(W.i32wrap) }
+        w.op(0xFE); w.u32(wide ? op + 1 : op); w.u32(wide ? 3 : 2); w.u32(0)
+        if !wide { w.op(W.i64extendS) }
+        writeReg(Int(d.rd))
+    }
+
+    /// LR.W / LR.D / SC.W / SC.D (left to the interpreter as `legacy`): the
+    /// reservation is the host address (as in Hart.executeAMO), SC a
+    /// compare-and-swap with the value LR loaded. Returns false when the
+    /// instruction is not one of them.
+    mutating func loadReservedStoreConditional(_ d: DInst, index: Int, off: Int32) -> Bool {
+        let L = BlockTranslator.self
+        let raw = d.raw
+        let f5 = raw >> 27, f3 = (raw >> 12) & 7
+        guard stateAddr != 0, d.len == 4, raw & 0x7F == 0x2F, f5 == 2 || f5 == 3, f3 == 2 || f3 == 3,
+              f5 == 3 || d.rs2 == 0 else { return false }
+        let wide = f3 == 3
+        let size = wide ? 8 : 4
+        let resAddr = stateField(\HartState.reservation), valAddr = stateField(\HartState.resValue)
+        if f5 == 2 {
+            atomicAddress(rs1: Int(d.rs1), size: size, write: false, index: index, off: off)
+            w.i32const(0); w.get(L.lHost); w.op(W.i64extendU)
+            w.store(W.i64store, align: 3, offset: resAddr)
+            w.get(L.lHost)
+            w.op(0xFE); w.u32(wide ? 0x11 : 0x16); w.u32(wide ? 3 : 2); w.u32(0)   // i64.atomic.load / load32_u
+            w.set(L.lB)
+            w.i32const(0); w.get(L.lB); w.store(W.i64store, align: 3, offset: valAddr)
+            w.get(L.lB)
+            if !wide { w.op(W.i32wrap); w.op(W.i64extendS) }
+            writeReg(Int(d.rd))
+            return true
+        }
+        atomicAddress(rs1: Int(d.rs1), size: size, write: true, index: index, off: off)
+        w.i32const(0); w.load(W.i64load, align: 3, offset: resAddr)
+        w.get(L.lHost); w.op(W.i64extendU)
+        w.op(W.i64eq)
+        w.op(W.if_); w.byte(W.i64)
+        w.get(L.lHost)
+        w.i32const(0); w.load(W.i64load, align: 3, offset: valAddr)
+        if !wide { w.op(W.i32wrap) }
+        readReg(Int(d.rs2))
+        if !wide { w.op(W.i32wrap) }
+        w.op(0xFE); w.u32(wide ? 0x49 : 0x48); w.u32(wide ? 3 : 2); w.u32(0)       // cmpxchg -> old value
+        w.i32const(0); w.load(W.i64load, align: 3, offset: valAddr)
+        if wide { w.op(W.i64ne) } else { w.op(W.i32wrap); w.op(W.i32ne) }
+        w.op(W.i64extendU)                                                        // 0 stored, 1 failed
+        w.op(W.else_)
+        w.i64const(1)
+        w.op(W.end)
+        writeReg(Int(d.rd))
+        w.i32const(0); w.i64const(-1); w.store(W.i64store, align: 3, offset: resAddr)
+        return true
+    }
+
+    /// cbo.zero: zero the 64-byte block (when the privilege level may).
+    mutating func cboZero(_ d: DInst, index: Int, off: Int32) {
+        let L = BlockTranslator.self
+        guard stateAddr != 0 else { helperStep(d, index: index, off: off); return }
+        let priv = stateField(\HartState.priv)
+        // Not allowed (the interpreter raises the exception): below M with
+        // menvcfg.CBZE clear, or in U with senvcfg.CBZE clear.
+        w.i32const(0); w.load(W.i64load, align: 3, offset: priv); w.i64const(Int64(Priv.M)); w.op(W.i64ne)
+        w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.menvcfg))
+        w.i64const(0x80); w.op(W.i64and); w.op(W.i64eqz)
+        w.i32const(0); w.load(W.i64load, align: 3, offset: priv); w.i64const(Int64(Priv.U)); w.op(W.i64eq)
+        w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.senvcfg))
+        w.i64const(0x80); w.op(W.i64and); w.op(W.i64eqz)
+        w.op(W.i32and)
+        w.op(W.i32or)
+        w.op(W.i32and)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
+        exitKind = 8
+        exitAt(index, pcOffset: off)
+        loopDepth -= 1
+        w.op(W.end)
+        readReg(Int(d.rs1)); w.i64const(-64); w.op(W.i64and); w.set(L.lAddr)
+        tlbLookup(write: true, size: 64, index: index, off: off)
+        w.get(L.lHost); w.i32const(0); w.i32const(64)
+        w.op(0xFC); w.u32(0x0B); w.byte(0x00)                                   // memory.fill
+    }
+
+    // MARK: CSRs
+
+    /// CSR instructions the kernel runs all the time, translated inline
+    /// (through jitStep each would end the batch): setting and clearing
+    /// sstatus.SIE (local_irq_save / restore) and the trap CSRs sscratch,
+    /// sepc, scause and stval. In U mode the block leaves before the
+    /// instruction (the interpreter raises the exception); other changes of
+    /// sstatus go through jitStep. Returns false for other instructions.
+    mutating func inlineCSR(_ d: DInst, index: Int, off: Int32) -> Bool {
+        let L = BlockTranslator.self
+        let raw = d.raw
+        guard stateAddr != 0, d.len == 4, raw & 0x7F == 0x73 else { return false }
+        let f3 = (raw >> 12) & 7, csr = raw >> 20
+        guard f3 != 0 && f3 != 4, csr == 0x100 || (csr >= 0x140 && csr <= 0x143) else { return false }
+        let rd = Int((raw >> 7) & 31), rs1 = Int((raw >> 15) & 31)
+        let op = f3 & 3                        // 1 write, 2 set bits, 3 clear bits
+        let imm = f3 >= 5
+        let writes = op == 1 || rs1 != 0
+        let status = csr == 0x100
+        if status && writes && (op == 1 || (imm && rs1 != Int(MStatus.SIE))) { return false }
+        // Privilege check (all of them are supervisor CSRs).
+        w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.priv))
+        w.i64const(Int64(Priv.S)); w.op(W.i64ltU)
+        w.op(W.if_); w.byte(W.void)
+        loopDepth += 1
+        exitKind = 8
+        exitAt(index, pcOffset: off)
+        loopDepth -= 1
+        w.op(W.end)
+        let field = stateField(status ? \HartState.mstatus : csr == 0x140 ? \HartState.sscratch :
+                                csr == 0x141 ? \HartState.sepc : csr == 0x142 ? \HartState.scause : \HartState.stval)
+        if writes {
+            if imm { w.i64const(Int64(rs1)) } else { readReg(rs1) }
+            w.set(L.lB)
+        }
+        // A register with bits other than SIE: jitStep.
+        let checked = status && writes && !imm
+        if checked {
+            w.get(L.lB); w.i64const(~Int64(MStatus.SIE)); w.op(W.i64and); w.op(W.i64eqz)
+            w.op(W.if_); w.byte(W.void)
+            loopDepth += 1
+        }
+        w.i32const(0); w.load(W.i64load, align: 3, offset: field); w.set(L.lA)
+        if writes {
+            w.i32const(0)
+            switch op {
+            case 1: w.get(L.lB)
+            case 2: w.get(L.lA); w.get(L.lB); w.op(W.i64or)
+            default: w.get(L.lA); w.get(L.lB); w.i64const(-1); w.op(W.i64xor); w.op(W.i64and)
+            }
+            if csr == 0x141 { w.i64const(-2); w.op(W.i64and) }
+            w.store(W.i64store, align: 3, offset: field)
+        }
+        w.get(L.lA)
+        if status { w.i64const(Int64(bitPattern: MStatus.sstatusMask)); w.op(W.i64and) }
+        writeReg(rd)
+        if status && writes && op == 2 {
+            // Interrupts enabled: leave after the instruction, ending the
+            // batch, when one is pending (Machine takes it).
+            w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.mip))
+            w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.hwip)); w.op(W.i64or)
+            w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.hwipExt)); w.op(W.i64or)
+            w.i32const(0); w.load(W.i64load, align: 3, offset: stateField(\HartState.mie)); w.op(W.i64and)
+            w.op(W.i64eqz); w.op(W.i32eqz)
+            w.op(W.if_); w.byte(W.void)
+            loopDepth += 1
+            w.i32const(0); w.i32const(1); w.store(0x3A, align: 0, offset: stateField(\HartState.breakBatch))   // i32.store8
+            w.get(L.lCtx); w.i32const(1)
+            w.store(W.i32store, align: 2, offset: UInt32(MemoryLayout<JITContext>.offset(of: \JITContext.stop)!))
+            exitKind = 8
+            exitAt(index + 1, pcOffset: off + 4)
+            loopDepth -= 1
+            w.op(W.end)
+        }
+        if checked {
+            loopDepth -= 1
+            w.op(W.else_)
+            loopDepth += 1
+            helperStep(d, index: index, off: off)
+            loopDepth -= 1
+            w.op(W.end)
+        }
+        return true
     }
 }

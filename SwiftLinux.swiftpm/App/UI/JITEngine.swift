@@ -6,7 +6,10 @@
 //
 // The page (Resources/engine.html, engine-main.js, engine-worker.js) talks to
 // the app through a script message handler; files and engine.wasm are served
-// through the "swiftlinux:" URL scheme. Everything else is in WebEngineCore.
+// through the "swiftlinux:" URL scheme. Several CPUs need a cross-origin
+// isolated page (shared memory): every response carries the headers for it,
+// and when WebKit does not isolate the app's scheme, the page is loaded from
+// 127.0.0.1 instead (LoopbackHTTPServer). Everything else is in WebEngineCore.
 
 import Foundation
 #if canImport(FoundationNetworking)
@@ -20,6 +23,9 @@ final class JITEngine: WebEngineCore {
 
     private var webView: WKWebView?
     private var host: JITWebHost?
+    private var server: LoopbackHTTPServer?
+    private var triedLoopback = false
+    private var loadingLoopback = false
 
     override func openTransport() {
         let h = JITWebHost()
@@ -31,6 +37,7 @@ final class JITEngine: WebEngineCore {
             return self.serve(path: url.path, query: url.query, body: body)
         }
         h.onFailure = { [weak self] message in self?.fail(message) }
+        h.onLoadFailure = { [weak self] message in self?.loadFailed(message) }
         host = h
         let cfg = WKWebViewConfiguration()
         cfg.setURLSchemeHandler(h, forURLScheme: JITEngine.scheme)
@@ -54,6 +61,43 @@ final class JITEngine: WebEngineCore {
         webView?.evaluateJavaScript(script, completionHandler: nil)
     }
 
+    /// The page is not cross-origin isolated but the machine has several
+    /// CPUs: load it from 127.0.0.1 (a secure context, where the isolation
+    /// headers take effect) once.
+    override func reloadIsolated() -> Bool {
+        guard !triedLoopback, let wv = webView else { return false }
+        triedLoopback = true
+        guard let s = LoopbackHTTPServer(port: 0, handler: { [weak self] path, query, body in
+            var result: (Int, String, Data) = (503, "text/plain", Data())
+            DispatchQueue.main.sync {
+                if let self = self { result = self.serve(path: path, query: query, body: body) }
+            }
+            return result
+        }) else { return false }
+        s.start()
+        server = s
+        loadingLoopback = true
+        wv.load(URLRequest(url: URL(string: "http://127.0.0.1:\(s.port)/engine.html")!))
+        return true
+    }
+
+    override func pageReady() {
+        loadingLoopback = false
+    }
+
+    private func loadFailed(_ message: String) {
+        if loadingLoopback, let wv = webView {
+            // No page from 127.0.0.1: back to the app's scheme (one CPU).
+            loadingLoopback = false
+            server?.stop()
+            server = nil
+            onLog?("multi-core: 127.0.0.1 unavailable (\(message)), running 1 CPU")
+            wv.load(URLRequest(url: URL(string: "\(JITEngine.scheme)://app/engine.html")!))
+            return
+        }
+        fail(message)
+    }
+
     override func closeTransport() {
         if let wv = webView {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "engine")
@@ -64,7 +108,10 @@ final class JITEngine: WebEngineCore {
         host?.onMessage = nil
         host?.onRequest = nil
         host?.onFailure = nil
+        host?.onLoadFailure = nil
         host = nil
+        server?.stop()
+        server = nil
     }
 
     private static func hostWindow() -> UIWindow? {
@@ -94,6 +141,7 @@ private final class JITWebHost: NSObject, WKScriptMessageHandler, WKURLSchemeHan
     var onMessage: (([String: Any]) -> Void)?
     var onRequest: ((URLRequest) -> (Int, String, Data))?
     var onFailure: ((String) -> Void)?
+    var onLoadFailure: ((String) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if let m = message.body as? [String: Any] { onMessage?(m) }
@@ -105,7 +153,8 @@ private final class JITWebHost: NSObject, WKScriptMessageHandler, WKURLSchemeHan
             return
         }
         let (status, type, data) = onRequest?(urlSchemeTask.request) ?? (404, "text/plain", Data())
-        let headers = ["Content-Type": type, "Content-Length": String(data.count), "Cache-Control": "no-store"]
+        var headers = ["Content-Type": type, "Content-Length": String(data.count), "Cache-Control": "no-store"]
+        for (k, v) in LoopbackHTTPServer.isolationHeaders { headers[k] = v }
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else {
             urlSchemeTask.didFailWithError(URLError(.cannotParseResponse))
             return
@@ -122,10 +171,10 @@ private final class JITWebHost: NSObject, WKScriptMessageHandler, WKURLSchemeHan
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        onFailure?("JITエンジンを読み込めません: \(error.localizedDescription)")
+        onLoadFailure?("JITエンジンを読み込めません: \(error.localizedDescription)")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        onFailure?("JITエンジンを読み込めません: \(error.localizedDescription)")
+        onLoadFailure?("JITエンジンを読み込めません: \(error.localizedDescription)")
     }
 }

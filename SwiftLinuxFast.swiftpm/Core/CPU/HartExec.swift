@@ -88,7 +88,7 @@ extension Hart {
             case 0x03: // LOAD
                 let addr = x[rs1] &+ immI(inst)
                 let vpn = addr &>> 12
-                let e = s.pointee.rTLB! + Int(truncatingIfNeeded: vpn & 1023)
+                let e = s.pointee.rTLB! + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn {
                     let hp = e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)
                     switch f3 {
@@ -236,7 +236,7 @@ extension Hart {
                 let addr = x[rs1] &+ immS(inst)
                 let v = x[rs2]
                 let vpn = addr &>> 12
-                let e = s.pointee.wTLB! + Int(truncatingIfNeeded: vpn & 1023)
+                let e = s.pointee.wTLB! + Hart.tlbIndex(vpn)
                 if e.pointee.tag == vpn {
                     let hp = e.pointee.host! + Int(truncatingIfNeeded: addr & 0xFFF)
                     switch f3 {
@@ -435,6 +435,14 @@ extension Hart {
 
     // MARK: - Atomics
 
+    /// The LR/SC reservation of physical address pa: its host address in RAM
+    /// (translated code reserves by host address too, see
+    /// BlockTranslator.loadReservedStoreConditional), else pa with bit 63 set.
+    @inline(__always) func reservationKey(_ pa: UInt64) -> UInt64 {
+        if let p = bus.hostPointer(pa) { return UInt64(UInt(bitPattern: p)) }
+        return pa | (1 << 63)
+    }
+
     func executeAMO(_ inst: UInt32, _ raw: UInt32, _ ilen: UInt64) {
         let rd = Int((inst &>> 7) & 31)
         let rs1 = Int((inst &>> 15) & 31)
@@ -454,7 +462,7 @@ extension Hart {
             guard let pa = translate(addr, Hart.accLoad) else { return }
             guard let v = isD ? load64(addr) : load32(addr) else { return }
             x[rd] = isD ? v : sext32(v)
-            s.pointee.reservation = pa
+            s.pointee.reservation = reservationKey(pa)
             s.pointee.resValue = v
             if smp { HostAtomic.fence() }
             s.pointee.pc = s.pointee.pc &+ ilen
@@ -462,7 +470,7 @@ extension Hart {
         }
         if f5 == 3 { // SC
             guard let pa = translate(addr, Hart.accStore) else { return }
-            if s.pointee.reservation == pa {
+            if s.pointee.reservation == reservationKey(pa) {
                 var stored = false
                 if smp {
                     let (hp, ok) = atomicHostPointer(addr, Int(size))
