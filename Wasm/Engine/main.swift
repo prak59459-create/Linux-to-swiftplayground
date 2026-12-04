@@ -36,6 +36,24 @@ func hostNetTx(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 @_extern(wasm, module: "env", name: "host_event")
 func hostEvent(_ bytes: UnsafePointer<UInt8>, _ count: Int32)
 
+/// The functions base..<base+count of a module installed by the calling
+/// worker's hart are no longer used (its translation cache dropped them): the
+/// host clears their table slots (to reuse them) and can free the module.
+@_extern(wasm, module: "env", name: "jit_free")
+func jitFreeImport(_ base: UInt32, _ count: UInt32)
+
+/// KB of modules freed with jit_free that the browser has not freed yet (its
+/// garbage collector frees them some time later).
+@_extern(wasm, module: "env", name: "jit_garbage")
+func jitGarbageImport() -> Int32
+
+/// The host's clock: nanoseconds since the machine started (about), as a
+/// Double, that never go back, one clock for all workers (also read by
+/// translated code for rdtime). (A Double, not an Int64: the host would make
+/// a BigInt, garbage, for every reading.)
+@_extern(wasm, module: "env", name: "host_clock")
+func hostClockImport() -> Double
+
 /// Several workers: wake the worker of hart `hart` (interrupt, IPI, start).
 @_extern(wasm, module: "env", name: "host_wake")
 func hostWake(_ hart: Int32)
@@ -117,6 +135,9 @@ struct EngineConfig: Decodable {
     var jitLoops: Int?
     var jitDebug: [Int]?
     var jitAsync: Bool?
+    var jitCodeMB: Int?                // translation cache of each hart, MB of modules (see Hart.jitCodeBudget)
+    var jitTables: Int?                // JIT tables of each hart (8 KB each)
+    var jitGarbageMB: Int?             // freed modules not yet freed by the browser, per hart
     /// Harts (more than one needs a shared memory: several workers).
     var cpus: Int?
     /// The memory is a shared WebAssembly memory (crossOriginIsolated pages).
@@ -174,6 +195,10 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
         mc.boot = .uefi
     }
     do {
+        Machine.hostClock = {
+            let t = hostClockImport()
+            return t > 0 && t < 1.8e19 ? UInt64(t) : 0
+        }
         let m = try Machine(config: mc)
         if case .uefi = mc.boot {
             let fw = UEFIFirmware(nvramPath: cfg.nvram)
@@ -210,7 +235,22 @@ public func engineInit(_ json: UnsafePointer<UInt8>, _ length: Int32) -> Int32 {
             }
             if cfg.jit ?? true {
                 h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
+                h.jitFree = { base, count in jitFreeImport(base, count) }
+                h.jitGarbage = { Int(jitGarbageImport()) }
             }
+            // The translation cache of each hart. The browser keeps about
+            // seven bytes of machine code and data per byte of module, for
+            // every hart, in the same process as the guest memory (and for
+            // dropped modules too, until its garbage collector frees them,
+            // up to half the cache): the larger the guest memory, the less
+            // is left for translations.
+            let harts = max(1, mc.cpus)
+            let big = mc.memoryMB >= 1536
+            let totalMB = big ? 24 : mc.memoryMB >= 1024 ? 40 : 64
+            let cacheMB = max(4, cfg.jitCodeMB ?? min(32, max(6, totalMB / harts)))
+            h.jitCodeBudget = cacheMB << 20
+            h.jitGarbageLimit = max(1, cfg.jitGarbageMB ?? max(2, cacheMB / 2)) << 10
+            h.jitTableBudget = max(256, cfg.jitTables ?? min(3072, max(768, (big ? 4096 : 6144) / harts)))
         }
         #if JITPROFILE
         Hart.stepLog = { s in log(s) }
@@ -441,6 +481,8 @@ public func engineLoopbench(_ path: UnsafePointer<UInt8>, _ pathLen: Int32, _ do
     let h = Hart(bus: bus)
     if jit != 0 {
         h.jitInstall = { p, n, c in jitInstallImport(p, Int32(n), Int32(c)) }
+        h.jitFree = { base, count in jitFreeImport(base, count) }
+        h.jitGarbage = { Int(jitGarbageImport()) }
         jitHart = h
         if jit & 3 == 2 { h.jitFollow = false }
         // Test options: 4 side paths, 8 no inner loops, 16 no calls translated again.

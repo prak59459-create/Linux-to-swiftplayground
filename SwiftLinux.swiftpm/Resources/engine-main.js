@@ -48,7 +48,7 @@ function spawnHarts(m) {
     }
     w.onmessage = (e) => { if (e.data.t === 'log') toApp(e.data); };
     w.onerror = (e) => toApp({ t: 'log', text: 'hart ' + h.hart + ' worker error: ' + (e.message || '') });
-    const msg = { t: 'secondary', memory: m.memory, ctl: m.ctl, body: m.body, wasm: m.wasm, hart: h.hart, stack: h.stack };
+    const msg = { t: 'secondary', memory: m.memory, ctl: m.ctl, body: m.body, wasm: m.wasm, hart: h.hart, stack: h.stack, clock: m.clock };
     try {
       w.postMessage(Object.assign({ module: m.module }, msg));
     } catch (e) {

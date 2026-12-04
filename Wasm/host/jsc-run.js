@@ -8,6 +8,7 @@
 const [wasmPath, configJSON, secondsArg, inputArg] = arguments;
 const limit = Number(secondsArg || 300);
 const now = () => (typeof preciseTime === 'function' ? preciseTime() : Date.now() / 1000);
+let jitD = null;   // the dispatcher's exports (tlb_slow)
 let mem, table, ex;
 let jitCount = 0, jitBytes = 0, tableFree = 0, tableNext = 0;
 let line = '';
@@ -164,7 +165,7 @@ const env = {
   jit_install_async(p, n, count, token) {
     const bytes = new Uint8Array(mem.buffer, p, n).slice();
     WebAssembly.compile(bytes).then((m) => {
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp, jit_tlbslow: jitD ? jitD.tlb_slow : undefined, jit_time: jitD ? jitD.time : undefined, host_clock: env.host_clock } }); if (!jitD && inst.exports.tlb_slow) jitD = inst.exports;
       if (tableFree < count) { const grow = Math.max(1024, count); tableNext = table.grow(grow); tableFree = grow; }
       const base = tableNext;
       for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
@@ -176,7 +177,7 @@ const env = {
   jit_install(p, n, count) {
     try {
       const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+      const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp, jit_tlbslow: jitD ? jitD.tlb_slow : undefined, jit_time: jitD ? jitD.time : undefined, host_clock: env.host_clock } }); if (!jitD && inst.exports.tlb_slow) jitD = inst.exports;
       if (tableFree < count) {
         const grow = Math.max(1024, count);
         tableNext = table.grow(grow);
@@ -239,6 +240,10 @@ const unsigned = (o) => {
 };
 env.host_wake = () => {};   // (one worker)
 env.host_yield = () => {};
+env.jit_free = () => {};    // (the table keeps the old functions)
+env.jit_garbage = () => 0;
+const clock0 = now();
+env.host_clock = () => (now() - clock0) * 1e9;
 const envImports = unsigned(env);
 if (engine.memory) envImports.memory = engine.memory;
 const instance = new WebAssembly.Instance(engine.module, { env: envImports, wasi_snapshot_preview1: unsigned(wasi) });

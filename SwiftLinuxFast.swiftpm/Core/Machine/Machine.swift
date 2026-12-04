@@ -138,8 +138,13 @@ public final class Machine {
     private var mipsWindowStart: UInt64 = 0
     private var mipsWindowCount: UInt64 = 0
 
+    /// The host's clock in nanoseconds (WebAssembly engine): the same clock
+    /// translated code reads for rdtime (see BlockTranslator.clockBase).
+    public static var hostClock: (() -> UInt64)?
+
     public static func monotonicNs() -> UInt64 {
         #if os(WASI)
+        if let c = hostClock { return c() }
         return UInt64(Date().timeIntervalSinceReferenceDate * 1e9)
         #else
         return DispatchTime.now().uptimeNanoseconds
@@ -149,6 +154,7 @@ public final class Machine {
     public init(config: MachineConfig) throws {
         self.config = config
         bootNs = Machine.monotonicNs()
+        BlockTranslator.clockBase = bootNs
         let ramSize = UInt64(max(64, config.memoryMB)) * 1024 * 1024
         #if os(WASI)
         // As much of the requested memory as the browser gives (at least 128 MB).
@@ -674,6 +680,7 @@ public final class Machine {
             h.serviceRemote()
             h.checkInterrupts()
             if hs.pointee.wfi || powerOffRequested || rebootRequested || n == 0 { break }
+            yieldIfContended()
             lock.lock()
             let more = !posted.isEmpty
             lock.unlock()
@@ -705,6 +712,13 @@ public final class Machine {
     public var smpPaused = false
     /// Secondary harts inside runHartSlice (bit per hart).
     private var smpInside: UInt64 = 0
+
+    /// Harts on other workers wait for the global lock: let them have it
+    /// (between two batches of instructions, so that interpreted code does
+    /// not keep it for long).
+    @inline(__always) private func yieldIfContended() {
+        if WorkerSMP.contended, let y = Machine.smpYield { y() }
+    }
 
     /// Stop all secondary harts before the boot hart resets the machine.
     private func parkWorkers() {
@@ -770,6 +784,7 @@ public final class Machine {
             h.serviceRemote()
             h.checkInterrupts()
             if hs.pointee.wfi || stopRequested || parkRequested || smpPaused || n == 0 { break }
+            yieldIfContended()
         }
         h.jitTick()
         return 0

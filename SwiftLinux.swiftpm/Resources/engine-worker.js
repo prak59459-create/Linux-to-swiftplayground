@@ -26,6 +26,43 @@ let running = false, paused = false, timer = 0, scheduled = false;
 let consoleBuf = [], consoleLen = 0;
 let netOut = [];
 let jitBlocks = 0, jitBytes = 0, tableFree = 0, tableNext = 0;
+const freeSlots = [];   // [base, count] of table ranges whose modules were freed (jit_free)
+const moduleBytes = new Map();  // base -> module size, for the statistics
+const moduleInstances = new Map();  // base -> instance (until jit_free)
+let liveBlocks = 0, liveBytes = 0, jitFreed = 0;
+// Freed modules stay in memory (with their machine code) until the browser's
+// garbage collector frees them, which can take a long time: their bytes are
+// counted until then (jit_garbage), and the emulator stops compiling while
+// there are too many (so the memory used for translated code stays bounded).
+let garbageBytes = 0;
+const collected = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry((n) => { garbageBytes -= n; }) : null;
+
+// The browser collects garbage only after allocating about as much memory as
+// a worker's heap holds, and that includes the engine's memory: with a large
+// guest memory, gigabytes, which the process may not have to spare. So the
+// workers have it collect now and then: moving an ArrayBuffer to a new
+// ArrayBuffer object counts as allocating its size, and costs no memory (the
+// buffer is never touched). They do so while dropped modules wait to be
+// freed (every 2 s at most), or every 10 s (other garbage).
+let gcBuf = null, gcBroken = false, gcAsked = 0, gcSeen = 0, gcCanary = false;
+const gcWatch = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(() => { gcSeen = performance.now(); gcCanary = false; }) : null;
+function nudgeGC(now) {
+  if (!gcWatch || gcBroken || now - gcAsked < 50) return;
+  if (now - gcSeen < (garbageBytes >= (1 << 20) ? 2000 : 10000)) return;
+  gcAsked = now;
+  try {
+    if (!gcCanary) { gcWatch.register({}, 0); gcCanary = true; }   // (collected: the collector ran)
+    if (!gcBuf) gcBuf = new ArrayBuffer(64 << 20);
+    for (let i = 0; i < 8; i++) {
+      gcBuf = typeof gcBuf.transfer === 'function' ? gcBuf.transfer() : structuredClone(gcBuf, { transfer: [gcBuf] });
+    }
+  } catch (e) {
+    gcBroken = true;
+    gcBuf = null;
+  }
+}
 let lastStats = 0;
 let display = null;     // { w, h, shadow: Uint32Array, busy, interval, timer, sent }
 let bodyMode = 'post';  // how writes reach the app: 'post' (binary body) or 'query'
@@ -34,41 +71,61 @@ let bodyMode = 'post';  // how writes reach the app: 'post' (binary body) or 'qu
 let multi = false;      // the GIL is in use
 let hartId = 0;         // the hart this worker runs (0: the boot hart, this worker drives the machine)
 let I32 = null;         // the shared memory as Int32Array
-let F64 = null;
+let F64 = null;         // the shared memory as Float64Array (the clock)
 let gil = 0;            // index of the lock word in I32 (+1: the hart holding it)
 let wakeAt = 0;         // index of this worker's wake counter in I32
 let clockAt = 0;        // index in F64 of the last time handed out (one clock for all harts)
+let clockLock = 0;      // index in I32 of its lock
 let jitW = null;        // the dispatcher's exports: w_tlb, w_step, w_fp take the GIL
+let jitD = null;        // the dispatcher's exports (tlb_slow)
 let lastSeen = 0;       // wake counter before the last run
-let idleGen = 0;
 let compiling = 0;      // modules being compiled in the background
 const STACK = 2 << 20;  // the Swift stack of each further hart
 
-/// Take the GIL (spin a little, then sleep on the lock word).
+// The GIL is a ticket lock (the same one as in the dispatcher module, see
+// WorkerSMP in JIT.swift): words [gil] next ticket, [gil + 4] ticket being
+// served, [gil + 5] workers sleeping on it. Workers get it in the order they
+// asked for it, so none can be kept out by the others taking it again and
+// again. Every sleep has a time limit: nothing waits forever, even if a
+// wake-up got lost.
+const SERVING = 4, SLEEPERS = 5;
+let lockWarned = 0;
+
+/// Take the GIL (spin a little, then sleep until it is this worker's turn).
 function lock() {
   if (!multi) return;
-  let c = Atomics.compareExchange(I32, gil, 0, 1);
-  if (c !== 0) {
-    for (let i = 0; i < 20000 && c !== 0; i++) {
-      if (Atomics.load(I32, gil) === 0) c = Atomics.compareExchange(I32, gil, 0, 1);
-    }
-    if (c !== 0) {
-      if (c !== 2) c = Atomics.exchange(I32, gil, 2);
-      while (c !== 0) {
-        Atomics.wait(I32, gil, 2);
-        c = Atomics.exchange(I32, gil, 2);
-      }
+  const t = Atomics.add(I32, gil, 1);
+  if (Atomics.load(I32, gil + SERVING) !== t) waitTurn(t);
+  Atomics.store(I32, gil + 1, hartId);
+}
+
+function waitTurn(t) {
+  const at = gil + SERVING;
+  for (let i = 0; i < 20000; i++) if (Atomics.load(I32, at) === t) return;
+  const t0 = performance.now();
+  for (;;) {
+    const s = Atomics.load(I32, at);
+    if (s === t) return;
+    Atomics.add(I32, gil + SLEEPERS, 1);
+    Atomics.wait(I32, at, s, 2);
+    Atomics.sub(I32, gil + SLEEPERS, 1);
+    const waited = performance.now() - t0;
+    if (waited > 10000 && performance.now() - lockWarned > 10000) {
+      lockWarned = performance.now();
+      log('multi-core: hart ' + hartId + ' has waited ' + Math.round(waited / 1000) + ' s for the lock (held by hart ' + I32[gil + 1] + ')');
     }
   }
-  Atomics.store(I32, gil + 1, hartId);
 }
 
 function unlock() {
   if (!multi) return;
-  if (Atomics.sub(I32, gil, 1) !== 1) {
-    Atomics.store(I32, gil, 0);
-    Atomics.notify(I32, gil, 1);
-  }
+  Atomics.add(I32, gil + SERVING, 1);
+  if (Atomics.load(I32, gil + SLEEPERS) !== 0) Atomics.notify(I32, gil + SERVING);
+}
+
+/// Whether other workers are waiting for the GIL (call holding it).
+function contended() {
+  return ((Atomics.load(I32, gil) - Atomics.load(I32, gil + SERVING)) | 0) > 1;
 }
 
 /// Run fn holding the GIL.
@@ -180,6 +237,40 @@ function gather(ptr, count) {
   return out;
 }
 
+// The clock of the emulator (host_clock) and of translated code (the
+// dispatcher's time, for rdtime): nanoseconds since clockOrigin (ms since
+// 1970: the boot hart's worker's time origin), a plain number that never goes
+// back (exact for months, then to a few ns). The guest reads it all the time,
+// so it makes no garbage (no BigInt): garbage of a worker is freed late (see
+// unsigned). With several workers all harts see one clock (the workers'
+// clocks may differ a little): the last time handed out is in the shared
+// memory, under a small lock (translated code reads it without the GIL, and
+// 8-byte stores may tear).
+let clockOrigin = performance.timeOrigin;
+let clockOffset = 0;    // performance.timeOrigin - clockOrigin
+let lastNs = 0;
+function nowNs() {
+  let ns = Math.round((clockOffset + performance.now()) * 1e6);
+  if (!multi) {
+    if (ns < lastNs) return lastNs;
+    lastNs = ns;
+    return ns;
+  }
+  // The lock is held for a moment only. If it stays taken (its worker was
+  // stopped holding it), take it anyway: nothing waits for good.
+  for (let i = 0; i < 20000; i++) {
+    if (Atomics.compareExchange(I32, clockLock, 0, 1) === 0) break;
+    if (i === 19999) Atomics.store(I32, clockLock, 1);
+  }
+  const last = F64[clockAt];
+  if (ns <= last) ns = last;
+  else F64[clockAt] = ns;
+  Atomics.store(I32, clockLock, 0);
+  if (ns < lastNs) ns = lastNs;
+  lastNs = ns;
+  return ns;
+}
+
 // Read cache: small reads are served from 256 KB chunks fetched once, which
 // saves most round trips to the app (it is the only writer of these files).
 const CHUNK = 256 * 1024;
@@ -282,16 +373,9 @@ const wasi = {
   environ_get() { return E.SUCCESS; },
   clock_res_get(id, p) { dv().setBigUint64(p, 1000n, true); return E.SUCCESS; },
   clock_time_get(id, precision, p) {
-    // Called very often (the emulator's clock): no BigInt.
-    let ms = performance.timeOrigin + performance.now();
-    if (multi) {
-      // All harts see one clock that never goes back (the workers' clocks
-      // may differ a little). Swift code calls this holding the GIL.
-      if (ms < F64[clockAt]) ms = F64[clockAt]; else F64[clockAt] = ms;
-    }
-    const ns = Math.round(ms * 1e6), hi = Math.floor(ns / 4294967296), d = dv();
-    d.setUint32(p, ns - hi * 4294967296, true);
-    d.setUint32(p + 4, hi, true);
+    // (Seldom: the emulator reads host_clock.) Clock 0 is the time of day.
+    const ns = id === 0 ? (performance.timeOrigin + performance.now()) * 1e6 : nowNs();
+    dv().setBigUint64(p, BigInt(Math.round(ns)), true);
     return E.SUCCESS;
   },
   fd_write(fd, ptr, count, nwritten) {
@@ -511,12 +595,31 @@ const env = {
       return 0;
     }
   },
+  jit_free(base, count) {
+    // The emulator dropped a module of this worker's hart (its translation
+    // cache is full, or the code changed): clear its table slots, so that
+    // the browser can free the module and its compiled code, and reuse them.
+    for (let i = 0; i < count; i++) table.set(base + i, null);
+    freeSlots.push([base, count]);
+    const n = moduleBytes.get(base) || 0, inst = moduleInstances.get(base);
+    liveBlocks -= count;
+    liveBytes -= n;
+    moduleBytes.delete(base);
+    moduleInstances.delete(base);
+    if (collected && inst) { garbageBytes += n; collected.register(inst, n); }
+    jitFreed++;
+  },
+  jit_garbage() { return Math.max(0, Math.round(garbageBytes / 1024)); },
+  host_clock() { return nowNs(); },
   host_wake(h) { if (multi) wakeHart(h); },
   host_yield() {
-    // Let the other workers run Swift code for a moment.
+    // Let the other workers run Swift code: those waiting for the GIL get it
+    // first (they hold earlier tickets). With none waiting, pause a moment so
+    // that harts in translated code can get there.
     if (!multi) return;
+    const queued = contended();
     unlock();
-    Atomics.wait(I32, wakeAt, Atomics.load(I32, wakeAt), 0.05);
+    if (!queued) Atomics.wait(I32, wakeAt, Atomics.load(I32, wakeAt), 0.05);
     lock();
   },
 };
@@ -527,20 +630,41 @@ function installModule(m, n, count) {
   // Translated code runs without the GIL: with several workers it calls the
   // emulator through the dispatcher's wrappers, which take it (the
   // dispatcher is the first module and gets the plain exports).
+  // Blocks also call the dispatcher's tlb_slow (the rest of their TLB lookups).
   const w = jitW || ex;
-  const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: jitW ? w.w_tlb : ex.jit_tlb, jit_step: jitW ? w.w_step : ex.jit_step, jit_fp: jitW ? w.w_fp : ex.jit_fp } });
-  if (multi && !jitW && inst.exports.w_tlb) jitW = inst.exports;
+  const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: jitW ? w.w_tlb : ex.jit_tlb, jit_step: jitW ? w.w_step : ex.jit_step, jit_fp: jitW ? w.w_fp : ex.jit_fp, jit_tlbslow: jitD ? jitD.tlb_slow : undefined, jit_time: jitD ? jitD.time : undefined, host_clock: nowNs } });
+  if (!jitD && inst.exports.tlb_slow) {
+    jitD = inst.exports;
+    if (multi) jitW = inst.exports;
+  }
+  const base = tableSlots(count);
+  for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
+  moduleBytes.set(base, n);
+  moduleInstances.set(base, inst);
+  liveBlocks += count;
+  liveBytes += n;
+  jitBlocks += count;
+  jitBytes += n;
+  return base;
+}
+
+/// `count` consecutive free table slots: from a freed module, or new ones.
+function tableSlots(count) {
+  for (let i = 0; i < freeSlots.length; i++) {
+    const r = freeSlots[i];
+    if (r[1] < count) continue;
+    const base = r[0];
+    if (r[1] === count) { freeSlots[i] = freeSlots[freeSlots.length - 1]; freeSlots.pop(); } else { r[0] += count; r[1] -= count; }
+    return base;
+  }
   if (tableFree < count) {
     const grow = Math.max(1024, count);
     tableNext = table.grow(grow);
     tableFree = grow;
   }
   const base = tableNext;
-  for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
   tableNext += count;
   tableFree -= count;
-  jitBlocks += count;
-  jitBytes += n;
   return base;
 }
 
@@ -576,17 +700,13 @@ function schedule(delay) {
 
 /// Several workers: the boot hart idles until the time is up or another
 /// worker wakes it (host_wake: an interrupt, or disk requests of other harts).
+/// It blocks for a few milliseconds at most (host_wake ends that at once) and
+/// then lets the messages of the page in. Atomics.waitAsync is not used: in
+/// WebKit workers its promise can resolve late or never (the timeout too),
+/// which stopped the boot hart for good.
 function idleWait(ms) {
-  const gen = ++idleGen;
-  if (typeof Atomics.waitAsync === 'function') {
-    const w = Atomics.waitAsync(I32, wakeAt, lastSeen, ms);
-    if (!w.async) { schedule(0); return; }
-    w.value.then(() => { if (gen === idleGen && !scheduled) loop(); });
-  } else {
-    // Block a little (host_wake ends it at once), then let messages in.
-    Atomics.wait(I32, wakeAt, lastSeen, Math.min(ms, 8));
-    schedule(0);
-  }
+  Atomics.wait(I32, wakeAt, lastSeen, Math.min(ms, 4));
+  schedule(0);
 }
 
 /// Input arrived: run now instead of waiting for the idle timer.
@@ -604,7 +724,6 @@ function stopped(reason) {
 }
 
 function loop() {
-  idleGen++;
   if (!running || paused) return;
   const t0 = performance.now();
   for (;;) {
@@ -631,12 +750,13 @@ function loop() {
           locks.push([I32[at + 1], I32[at + 2], I32[at + 3], I32[at + 4], I32[at + 5], I32[at + 6], I32[at + 7]]);
         }
       }
-      post({ t: 'stats', mips: ex.engine_mips(), blocks: jitBlocks, kb: Math.round(jitBytes / 1024), status: ex.engine_status(), cpus: multi ? per.length : 1, harts: per, locks });
+      post({ t: 'stats', mips: ex.engine_mips(), blocks: jitBlocks, kb: Math.round(jitBytes / 1024), status: ex.engine_status(), cpus: multi ? per.length : 1, harts: per, locks,
+             live: [liveBlocks, Math.round(liveBytes / 1024), jitFreed, Math.round(garbageBytes / 1024), Math.round((now - gcSeen) / 1000)], memMB: Math.round(mem.buffer.byteLength / 1048576) });
     }
     unlock();
     if (r < 0) { stopped(); return; }
-    if (r > 0) { flushOutput(); schedule(r); return; }
-    if (now - t0 > (compiling ? 1 : 12)) { flushOutput(); schedule(0); return; }
+    if (r > 0) { flushOutput(); nudgeGC(now); schedule(r); return; }
+    if (now - t0 > (compiling ? 1 : 12)) { flushOutput(); nudgeGC(now); schedule(0); return; }
   }
 }
 
@@ -661,7 +781,8 @@ function hartLoop() {
     // Nothing to do: sleep until woken (an interrupt, IPI or start) or the time is up.
     if (r > 0) Atomics.wait(I32, wakeAt, seen, Math.min(r, 20));
     // Return to the event loop now and then: compiled modules arrive there.
-    if (performance.now() - t0 > (compiling ? 1 : 10)) { schedule(0); return; }
+    const now = performance.now();
+    if (now - t0 > (compiling ? 1 : 10)) { nudgeGC(now); schedule(0); return; }
   }
 }
 
@@ -671,6 +792,8 @@ function displayTick() {
   const d = display;
   d.timer = 0;
   if (!running) return;
+  // (An answer of the app that never came must not stop the screen for good.)
+  if (d.busy && performance.now() - d.busySince > 3000) d.busy = false;
   if (d.busy || paused) { scheduleDisplay(); return; }
   const p = locked(() => ex.engine_fb()) >>> 0;
   if (!p) { scheduleDisplay(); return; }
@@ -690,8 +813,10 @@ function displayTick() {
   }
   if (y0 < 0) { scheduleDisplay(); return; }
   sh.set(fb.subarray(y0 * w, (y1 + 1) * w), y0 * w);
-  const rows = new Uint8Array(sh.buffer, y0 * w * 4, (y1 - y0 + 1) * w * 4).slice();
+  // (No copy: the Blob, or b64encode, copies the rows before they change.)
+  const rows = new Uint8Array(sh.buffer, y0 * w * 4, (y1 - y0 + 1) * w * 4);
   d.busy = true;
+  d.busySince = performance.now();
   const send = (bytes, z) => {
     post({ t: 'fb', y: y0, rows: y1 - y0 + 1, z, b64: b64encode(bytes) });
     d.sent += bytes.length;
@@ -715,11 +840,25 @@ function scheduleDisplay() {
 
 // Pointers arrive as signed 32-bit numbers: above 2 GB (a large guest
 // memory) they would be negative. Pass every number on as unsigned.
+// The wrappers make no garbage (rest parameters would make two arrays per
+// call): a worker's heap includes the engine's memory, so its garbage
+// collector waits until about that much more was allocated, which with a
+// large guest memory is gigabytes. Calls that make garbage in quantity must
+// not run often in the workers.
 function unsigned(o) {
+  const u = (x) => (typeof x === 'number' ? x >>> 0 : x);
   const r = {};
   for (const k of Object.keys(o)) {
     const f = o[k];
-    r[k] = (...a) => f(...a.map((x) => (typeof x === 'number' ? x >>> 0 : x)));
+    switch (f.length) {
+      case 0: r[k] = () => f(); break;
+      case 1: r[k] = (a) => f(u(a)); break;
+      case 2: r[k] = (a, b) => f(u(a), u(b)); break;
+      case 3: r[k] = (a, b, c) => f(u(a), u(b), u(c)); break;
+      case 4: r[k] = (a, b, c, d) => f(u(a), u(b), u(c), u(d)); break;
+      case 5: r[k] = (a, b, c, d, e) => f(u(a), u(b), u(c), u(d), u(e)); break;
+      default: r[k] = (...a) => f(...a.map(u));
+    }
   }
   return r;
 }
@@ -839,13 +978,14 @@ async function start(config) {
       gil = ctl >>> 2;
       wakeAt = gil + 16;
       clockAt = (ctl + 8) / 8;
+      clockLock = gil + 6;
       const harts = [];
       for (let k = 1; k < cpus; k++) {
         const top = (ex.engine_alloc(STACK) >>> 0) + STACK;
         harts.push({ hart: k, stack: top - (top % 16) });
       }
       multi = true;
-      const m = { t: 'spawn', memory: mem, ctl, body: bodyMode, harts, wasm: wasmName };
+      const m = { t: 'spawn', memory: mem, ctl, body: bodyMode, harts, wasm: wasmName, clock: clockOrigin };
       try {
         post(Object.assign({ module }, m));
       } catch (e) {
@@ -855,7 +995,7 @@ async function start(config) {
     }
     if (config.display) {
       const [w, h] = config.display;
-      display = { w, h, shadow: new Uint32Array(w * h), busy: false, timer: 0, interval: 50, sent: 0 };
+      display = { w, h, shadow: new Uint32Array(w * h), busy: false, busySince: 0, timer: 0, interval: 50, sent: 0 };
     }
     running = true;
     post({ t: 'running', mode: inWorker ? 'worker' : 'page', body: bodyMode, cpus });
@@ -888,6 +1028,8 @@ async function startSecondary(m) {
     gil = m.ctl >>> 2;
     wakeAt = gil + 16 * (hartId + 1);
     clockAt = (m.ctl + 8) / 8;
+    clockLock = gil + 6;
+    if (typeof m.clock === 'number') { clockOrigin = m.clock; clockOffset = performance.timeOrigin - clockOrigin; }
     multi = true;
     running = true;
     schedule(0);
