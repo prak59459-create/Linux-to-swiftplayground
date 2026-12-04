@@ -1352,9 +1352,13 @@ struct BlockTranslator {
         // Swift functions take two more i32s on WebAssembly (self and error).
         // Type 2: the dispatcher's tlb_slow (address, TLB entry, size | write << 12);
         // type 3: its time () -> mtime.
-        m.section(1, [0x04] + BlockTranslator.blockType + [0x60, 0x04, W.i64, W.i32, W.i32, W.i32, 0x01, W.i32,
-                                                           0x60, 0x03, W.i64, W.i32, W.i32, 0x01, W.i32,
-                                                           0x60, 0x00, 0x01, W.i64])
+        let importTypes: [UInt8] = [0x60, 0x04, W.i64, W.i32, W.i32, W.i32, 0x01, W.i32,
+                                    0x60, 0x03, W.i64, W.i32, W.i32, 0x01, W.i32,
+                                    0x60, 0x00, 0x01, W.i64]
+        var types: [UInt8] = [0x04]
+        types.append(contentsOf: BlockTranslator.blockType)
+        types.append(contentsOf: importTypes)
+        m.section(1, types)
         var imp = WasmWriter()
         imp.u32(6)
         memoryImport(&imp)
@@ -1629,6 +1633,14 @@ struct BlockTranslator {
             f.op(W.end)
             return f.bytes
         }
+        // (Joined by a function, not by `+`: long chains of `+` and array
+        // literals take some compilers too long to type-check.)
+        func joined(_ parts: [UInt8]...) -> [UInt8] {
+            var r: [UInt8] = []
+            for p in parts { r.append(contentsOf: p) }
+            return r
+        }
+        let dispatcherType: [UInt8] = [0x60, 0x01, W.i32, 0x01, W.i32]
         func importFn(_ imp: inout WasmWriter, _ name: String, type: UInt32) {
             imp.u32(3); imp.bytes += Array("env".utf8)
             imp.u32(UInt32(name.utf8.count)); imp.bytes += Array(name.utf8)
@@ -1638,7 +1650,7 @@ struct BlockTranslator {
             // Types: 0 blocks, 1 the dispatcher (JITContext*) -> instructions
             // run, 2 jit_tlb, 3 tlb_slow, 4 time, 5 host_clock. Functions:
             // 0 jit_tlb, 1 host_clock, 2 dispatcher, 3 tlb_slow, 4 time.
-            m.section(1, [0x06] + blockType + [0x60, 0x01, W.i32, 0x01, W.i32] + helperType + slowType + timeType + clockType)
+            m.section(1, joined([0x06], blockType, dispatcherType, helperType, slowType, timeType, clockType))
             var imp = WasmWriter()
             imp.u32(4)
             memoryImport(&imp)
@@ -1672,7 +1684,8 @@ struct BlockTranslator {
         // call, for the translated blocks of this worker.
         // Types: 0 blocks, 1 dispatcher, 2 helpers (i64, i32, i32, i32) -> i32, 3 () -> (),
         // 4 tlb_slow, 5 time, 6 host_clock.
-        m.section(1, [0x07] + blockType + [0x60, 0x01, W.i32, 0x01, W.i32] + helperType + [0x60, 0x00, 0x00] + slowType + timeType + clockType)
+        let voidType: [UInt8] = [0x60, 0x00, 0x00]
+        m.section(1, joined([0x07], blockType, dispatcherType, helperType, voidType, slowType, timeType, clockType))
         var imp = WasmWriter()
         imp.u32(6)
         memoryImport(&imp)

@@ -293,7 +293,10 @@ swift build -c release
 - `guest/alpine/overlay` — 同梱 Alpine に追加するファイル
 - `scripts/build-alpine-image.sh` — カーネルと Alpine から同梱ディスクを作る（エミュレータ自身でパッケージを導入）
 - `scripts/make-fast-variant.sh` — `SwiftLinuxFast.swiftpm` を生成
-- `Tools/uicheck/check.sh` — iOS 用 UI コードを Linux 上でスタブに対して型チェック
+- `Tools/uicheck/check.sh` — iOS 用 UI コードを Linux 上でスタブに対して型チェック。
+  `OLD_SWIFTC=<Swift 6.0 のツールチェーン>/usr/bin/swiftc` を付けると `Core` を古いコンパイラでも型チェックします
+  （iPad の Swift Playgrounds のコンパイラは古いことがあり、新しいコンパイラでは通る長い式で
+  「unable to type-check this expression in reasonable time」になることがあるため）
 - `swift build && .build/debug/rvemu apptest /tmp/docs SwiftLinux.swiftpm/Resources/alpine.svmz` —
   アプリのモデル層（VM 作成 → 起動メニューをタップ → ターミナルでコマンド実行 → `ls` の結果のフォルダを
   タップして移動 → `htop` でマウス対応を確認）を通しテスト
