@@ -116,6 +116,7 @@ extension Hart {
                     ce.pointee.pc = pc
                     ce.pointee.fn = v & 0x7FFF_FFFF
                     ce.pointee.priv = priv
+                    jitTouch(v & 0x7FFF_FFFF)
                     ctx.pointee.rTLB = rTLB
                     ctx.pointee.wTLB = wTLB
                     ctx.pointee.xTLB = s.pointee.xTLB
@@ -209,8 +210,11 @@ extension Hart {
                     bounceSlot = slot
                 } else if v < jitThreshold {
                     jt[ji] = v &+ 1
-                } else if v == jitThreshold {
+                } else if v < Hart.jitQueued {
+                    // (At or beyond the threshold: it may have been lowered.)
                     queueBlock(page, ji, pc)
+                    // (The translation cache may have been dropped: enter the page again.)
+                    if s.pointee.decJit == nil { decBase = UInt64.max }
                     continue run
                 }
             }
@@ -1156,7 +1160,16 @@ extension Hart {
     }
 
     func queueBlock(_ page: UnsafeMutablePointer<DInst>, _ index: Int, _ pc: UInt64) {
-        guard jitInstall != nil, let jt = s.pointee.decJit, let host = s.pointee.decHost else { return }
+        guard let jt = s.pointee.decJit else { return }
+        // (The slot must leave the threshold, or the run loop would come back here.)
+        guard jitInstall != nil, let host = s.pointee.decHost else { jt[index] = Hart.jitNever; return }
+        if (jitPending.count >= Hart.jitBatch || jitPendingBytes >= Hart.jitBatchBytes) && jitGarbageHigh {
+            // Too many freed modules wait for the host's garbage collector,
+            // and a whole module waits to be compiled (flushJIT lets one go
+            // a second meanwhile): count again and try later.
+            jt[index] = jitThreshold / 2
+            return
+        }
         let ppn = ramPageNumber(host)
         let hints = jalrHints
         #if JITPROFILE
@@ -1223,6 +1236,11 @@ extension Hart {
 
     /// Called between slices of execution: compile what has waited a while.
     public func jitTick() {
+        if jitCacheFull {
+            jitEvict()
+        } else if jitClockBytes >= jitCodeBudget / 8 || jitClockTables >= jitTableBudget / 8 {
+            jitAdvanceClock()
+        }
         if jitPending.isEmpty { return }
         jitPendingAge += 1
         if jitPendingAge >= 3 { flushJIT() }
@@ -1238,6 +1256,8 @@ extension Hart {
 
     /// Compile all queued translations in one module and enable them.
     func flushJIT() {
+        if jitCompilePaused { return }      // (stays queued; jitTick tries again)
+        if jitCacheFull { jitEvict() }
         let pending = jitPending
         jitPending.removeAll(keepingCapacity: true)
         jitPendingBytes = 0
@@ -1249,7 +1269,14 @@ extension Hart {
         if jitDispatcher == 0 {
             let d = BlockTranslator.dispatcherModule(hart: index)
             let fn = d.withUnsafeBytes { install($0.baseAddress!, $0.count, 1) }
-            if fn == 0 || fn >= 0x8000_0000 { give_up(); jitInstall = nil; return }
+            if fn == 0 || fn >= 0x8000_0000 {
+                // No translations at all: the interpreter runs everything.
+                give_up()
+                jitInstall = nil
+                s.pointee.decJit = nil
+                s.pointee.decBase = UInt64.max
+                return
+            }
             jitDispatcher = fn
             let c = UnsafeMutablePointer<JITCacheEntry>.allocate(capacity: JITCache.count)
             c.initialize(repeating: JITCacheEntry(), count: JITCache.count)
@@ -1270,25 +1297,33 @@ extension Hart {
             jitInFlight[token] = nil
         }
         let base = module.withUnsafeBytes { install($0.baseAddress!, $0.count, pending.count) }
-        installCompiled(pending, base: base)
+        installCompiled(pending, base: base, bytes: module.count)
     }
 
     /// A module compiled in the background is ready (base = function table
     /// index of its first function, 0 = failed).
     public func jitCompiled(token: UInt32, base: UInt32) {
         guard let pending = jitInFlight.removeValue(forKey: token) else { return }
-        installCompiled(pending, base: base)
+        installCompiled(pending, base: base, bytes: pending.reduce(64) { $0 + $1.body.count + 16 })
     }
 
-    private func installCompiled(_ pending: [PendingBlock], base: UInt32) {
+    private func installCompiled(_ pending: [PendingBlock], base: UInt32, bytes: Int) {
         if base == 0 || base >= 0x8000_0000 - UInt32(pending.count) {
             for p in pending { pendingSlot(p)?.pointee = Hart.jitNever }
             return
         }
+        var blocks = [UInt64](repeating: UInt64.max, count: pending.count)
+        var live = false
+        defer {
+            // The module stays while some of its blocks are reachable.
+            if live { jitRegister(base: base, bytes: bytes, blocks: blocks) } else { jitFree?(base, UInt32(pending.count)) }
+        }
         for (i, p) in pending.enumerated() {
-            // The page may have been written meanwhile.
+            // The page may have been written (or its table dropped) meanwhile.
             guard let slot = pendingSlot(p) else { continue }
             slot.pointee = (base + UInt32(i)) | 0x8000_0000
+            blocks[i] = UInt64(p.ppn) << 11 | UInt64(p.index)
+            live = true
             // Stores to the page (and the pages it continues into) must now
             // drop translations.
             for q in [p.ppn] + p.deps where (bus.codeFlags[q] & Hart.jitBit) == 0 {

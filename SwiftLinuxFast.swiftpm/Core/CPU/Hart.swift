@@ -92,6 +92,44 @@ public final class Hart {
     /// Per RAM page: JIT table (see `jitTable`), and code generation / epoch.
     var jitTables: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
     var jitGens: UnsafeMutablePointer<UInt32>?
+    /// Limits of this hart's translation cache: bytes of live WebAssembly
+    /// modules and JIT tables (8 KB each). Beyond them the modules and tables
+    /// used least recently are dropped (see `jitEvict`), so the memory of
+    /// translated code (and of the browser's compiled code) stays bounded
+    /// however much code the guest runs, while hot code stays translated.
+    public var jitCodeBudget = 24 << 20
+    public var jitTableBudget = 3072
+    var jitCodeBytes = 0
+    var jitTableCount = 0
+    /// Live modules of translated blocks, by id (`base` 0: a free entry), and
+    /// the module of each function table index.
+    var jitModules: [JITModule] = []
+    var jitFreeModules: [Int] = []
+    var jitSlotModule: [Int32] = []
+    var jitModuleSeq: UInt32 = 0
+    /// Age of translations: modules and pages carry the clock of their last
+    /// use; it advances as code is translated (see `jitAdvanceClock`).
+    var jitClock: UInt32 = 1
+    var jitClockBytes = 0
+    var jitClockTables = 0
+    var jitPageStamp: UnsafeMutablePointer<UInt32>?
+    /// Modules and tables dropped to stay within the limits (statistics).
+    public internal(set) var jitEvictedModules = 0
+    public internal(set) var jitEvictedTables = 0
+    /// Tells the host that the functions base..<base+count of a module are no
+    /// longer used (it can free the module). Set by the WebAssembly host.
+    public var jitFree: ((UInt32, UInt32) -> Void)?
+    /// KB of freed modules the host still holds (until its garbage collector
+    /// frees them); beyond `jitGarbageLimit` nothing is compiled.
+    public var jitGarbage: (() -> Int)?
+    public var jitGarbageLimit = 16 << 10
+    var jitPausedNs: UInt64 = 0
+    /// While translations are dropped again and again (the hot code does not
+    /// fit), only hotter code is compiled: `jitThreshold` rises, up to 8 times
+    /// `jitBaseThreshold`, and comes back down when the cache settles.
+    var jitBaseThreshold: UInt32 = 0
+    var jitLastEvictNs: UInt64 = 0
+    var jitCalmTicks = 0
     /// Starts compiling a module with translated blocks in the background
     /// (bytes, length, number of functions, token); the host later calls
     /// `jitCompiled(token:base:)`. Returns false if it cannot.

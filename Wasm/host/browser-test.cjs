@@ -144,7 +144,8 @@ async function onMessage(m) {
     } else if (step === 2 && /JIT-OK 42/.test(screen)) {
       step = 3;
       type(`wget -q -O - http://10.0.2.2:${port}/fs/ping; echo; echo NET-DONE\n`);
-    } else if (step === 3 && /NET-DONE/.test(screen.split('wget -q')[1] || '')) {
+    } else if (step === 3 && /\nNET-DONE/.test(screen.split('wget -q')[1] || '')) {
+      // (The output's NET-DONE starts a line; the echoed command has it too.)
       if (!/\{"ok":true\}/.test(screen)) fail('no answer from the host over the network');
       step = 4;
       type('sync; poweroff\n');

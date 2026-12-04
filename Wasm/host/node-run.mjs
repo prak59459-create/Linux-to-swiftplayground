@@ -6,6 +6,7 @@ import process from 'node:process';
 
 const [wasmPath, configJSON, secondsArg] = process.argv.slice(2);
 const limit = Number(secondsArg || 600) * 1000;
+let jitD = null;   // the dispatcher's exports (tlb_slow)
 let mem, table;
 let jitCount = 0, jitBytes = 0;
 const dec = new TextDecoder();
@@ -14,11 +15,11 @@ const imports = {
     host_console: (p, n) => { process.stdout.write(new Uint8Array(mem.buffer, p, n)); },
     host_log: (p, n) => { process.stderr.write('[engine] ' + dec.decode(new Uint8Array(mem.buffer, p, n)) + '\n'); },
     host_net_tx: () => {},
-    host_event: () => {}, jit_install_async: () => 0, host_yield: () => {}, host_wake: () => {},
+    host_event: () => {}, jit_install_async: () => 0, host_yield: () => {}, host_wake: () => {}, jit_free: () => {}, jit_garbage: () => 0, host_clock: () => performance.now() * 1e6,
     jit_install: (p, n, count) => {
       try {
         const m = new WebAssembly.Module(new Uint8Array(mem.buffer, p, n).slice());
-        const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp } });
+        const inst = new WebAssembly.Instance(m, { env: { memory: mem, table, jit_tlb: ex.jit_tlb, jit_step: ex.jit_step, jit_fp: ex.jit_fp, jit_tlbslow: jitD ? jitD.tlb_slow : undefined, jit_time: jitD ? jitD.time : undefined, host_clock: () => performance.now() * 1e6 } }); if (!jitD && inst.exports.tlb_slow) jitD = inst.exports;
         const base = table.grow(count);
         for (let i = 0; i < count; i++) table.set(base + i, inst.exports['f' + i]);
         jitCount += count; jitBytes += n;

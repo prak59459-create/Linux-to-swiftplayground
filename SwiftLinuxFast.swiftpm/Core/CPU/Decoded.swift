@@ -388,7 +388,12 @@ enum Decoder {
 }
 
 extension Hart {
+    #if arch(wasm32)
+    // (Most code runs translated there: a smaller cache, 16 MB per hart.)
+    static let decodedPageBits = 9
+    #else
     static let decodedPageBits = 10
+    #endif
     static let decodedPageCount = 1 << decodedPageBits
 
     /// Placeholder page used while no page is current.
@@ -609,8 +614,12 @@ extension Hart {
             let g = UnsafeMutablePointer<UInt32>.allocate(capacity: bus.ramPages * 2)
             g.initialize(repeating: 0, count: bus.ramPages * 2)
             jitGens = g
+            let st = UnsafeMutablePointer<UInt32>.allocate(capacity: bus.ramPages)
+            st.initialize(repeating: 0, count: bus.ramPages)
+            jitPageStamp = st
         }
         let tables = jitTables!, gens = jitGens!
+        jitPageStamp![ppn] = jitClock
         if let t = tables[ppn] {
             if gens[2 * ppn] != bus.codeGen[ppn] {
                 // The page was written (by a device or another path) since.
@@ -622,7 +631,162 @@ extension Hart {
         t.initialize(repeating: 0, count: Decoder.slotsPerPage)
         tables[ppn] = t
         gens[2 * ppn] = bus.codeGen[ppn]
+        jitTableCount += 1
+        jitClockTables += 1
         return t
+    }
+
+    /// Whether the host holds more dropped modules than `jitGarbageLimit`
+    /// (its garbage collector has not freed them yet).
+    var jitGarbageHigh: Bool {
+        guard let g = jitGarbage else { return false }
+        return g() > jitGarbageLimit
+    }
+
+    /// Whether compiling waits until the host has freed dropped modules.
+    /// (One module a second still goes: the browser collects garbage as
+    /// memory is allocated, so compiling nothing at all might wait for good.)
+    var jitCompilePaused: Bool {
+        guard jitGarbageHigh else { jitPausedNs = 0; return false }
+        let now = Machine.monotonicNs()
+        if jitPausedNs == 0 || now &- jitPausedNs >= 1_000_000_000 {
+            let first = jitPausedNs == 0
+            jitPausedNs = now
+            return first
+        }
+        return true
+    }
+
+    /// Whether the translation cache is beyond its limits.
+    var jitCacheFull: Bool {
+        return jitCodeBytes > jitCodeBudget || jitTableCount > jitTableBudget
+    }
+
+    /// A block of the module with function `fn` is entered: it is in use.
+    @inline(__always) func jitTouch(_ fn: UInt32) {
+        let i = Int(truncatingIfNeeded: fn)
+        if i < jitSlotModule.count {
+            let m = Int(truncatingIfNeeded: jitSlotModule[i])
+            if m >= 0 { jitModules[m].stamp = jitClock }
+        }
+    }
+
+    /// Note an installed module: functions base..<base+blocks.count, whose
+    /// translations sit in the JIT table slots `blocks` (UInt64.max: none).
+    func jitRegister(base: UInt32, bytes: Int, blocks: [UInt64]) {
+        let count = UInt32(blocks.count)
+        jitModuleSeq &+= 1
+        let m = JITModule(base: base, count: count, bytes: bytes, stamp: jitClock, seq: jitModuleSeq, blocks: blocks)
+        let id: Int
+        if let f = jitFreeModules.popLast() {
+            id = f
+            jitModules[id] = m
+        } else {
+            id = jitModules.count
+            jitModules.append(m)
+        }
+        let end = Int(base + count)
+        if jitSlotModule.count < end {
+            jitSlotModule.append(contentsOf: repeatElement(-1, count: max(end - jitSlotModule.count, 1024)))
+        }
+        var i = Int(base)
+        while i < end { jitSlotModule[i] = Int32(truncatingIfNeeded: id); i += 1 }
+        jitCodeBytes += bytes
+        jitClockBytes += bytes
+    }
+
+    /// Drop module `id`: its translations go back to counting, and the host
+    /// may free it.
+    func jitDropModule(_ id: Int) {
+        let m = jitModules[id]
+        if m.base == 0 { return }
+        if let tables = jitTables {
+            for (i, b) in m.blocks.enumerated() where b != UInt64.max {
+                let ppn = Int(truncatingIfNeeded: b &>> 11), index = Int(truncatingIfNeeded: b & 0x7FF)
+                if let t = tables[ppn], t[index] == (m.base + UInt32(i)) | 0x8000_0000 { t[index] = 0 }
+            }
+        }
+        var i = Int(m.base)
+        let end = min(Int(m.base + m.count), jitSlotModule.count)
+        while i < end { jitSlotModule[i] = -1; i += 1 }
+        jitFree?(m.base, m.count)
+        jitCodeBytes -= m.bytes
+        jitModules[id] = JITModule()
+        jitFreeModules.append(id)
+        jitEvictedModules += 1
+    }
+
+    /// Age translations: what is entered from now on is newer than all
+    /// before. Every block is entered through the interpreter loop again
+    /// (where it is stamped) once the jump cache is cleared.
+    func jitAdvanceClock() {
+        // A whole cache of code compiled without dropping any: back towards
+        // the normal threshold.
+        jitCalmTicks += 1
+        if jitCalmTicks >= 8 && jitBaseThreshold != 0 && jitThreshold > jitBaseThreshold {
+            jitThreshold = max(jitBaseThreshold, jitThreshold / 2)
+            jitCalmTicks = 0
+        }
+        jitClock &+= 1
+        jitClockBytes = 0
+        jitClockTables = 0
+        clearJITCache()
+        s.pointee.decBase = UInt64.max
+    }
+
+    /// The translation cache is beyond its limits: drop the modules and JIT
+    /// tables used least recently, down to 3/4 of the limits. Only outside
+    /// translated code (between slices, or in the run loop).
+    public func jitEvict() {
+        if jitCodeBytes > jitCodeBudget * 3 / 4 {
+            var order: [(UInt32, UInt32, Int)] = []
+            order.reserveCapacity(jitModules.count)
+            for (id, m) in jitModules.enumerated() where m.base != 0 { order.append((m.stamp, m.seq, id)) }
+            order.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+            let target = jitCodeBudget * 3 / 4
+            for (_, _, id) in order {
+                if jitCodeBytes <= target { break }
+                jitDropModule(id)
+            }
+            // Dropping again soon after the last time: the hot code does not
+            // fit, so compile only hotter code for a while.
+            let now = Machine.monotonicNs()
+            if jitBaseThreshold == 0 { jitBaseThreshold = jitThreshold }
+            if jitLastEvictNs != 0 && now &- jitLastEvictNs < 10_000_000_000 {
+                jitThreshold = min(jitThreshold &* 2, jitBaseThreshold &* 8)
+            }
+            jitLastEvictNs = now
+            jitCalmTicks = 0
+        }
+        if jitTableCount > jitTableBudget * 3 / 4, let tables = jitTables, let stamps = jitPageStamp {
+            // Ages of the tables (clock ticks since their last use), then
+            // drop the oldest. Their translations are no longer reached; the
+            // modules holding them go when they are the oldest.
+            let n = bus.ramPages
+            let target = jitTableBudget * 3 / 4
+            var hist = [Int](repeating: 0, count: 17)
+            var ppn = 0
+            while ppn < n {
+                if tables[ppn] != nil { hist[Int(min(16, jitClock &- stamps[ppn]))] += 1 }
+                ppn += 1
+            }
+            var keep = jitTableCount, cutoff = 17
+            while cutoff > 0 && keep > target { cutoff -= 1; keep -= hist[cutoff] }
+            ppn = 0
+            while ppn < n {
+                if let t = tables[ppn], Int(min(16, jitClock &- stamps[ppn])) >= cutoff {
+                    t.deallocate()
+                    tables[ppn] = nil
+                    jitGens![2 * ppn + 1] &+= 1     // epoch: queued translations are stale
+                    jitTableCount -= 1
+                    jitEvictedTables += 1
+                }
+                ppn += 1
+            }
+        }
+        jitCodeEpoch &+= 1
+        s.pointee.decJit = nil
+        jitAdvanceClock()
     }
 
     private func resetJITTable(_ t: UnsafeMutablePointer<UInt32>, _ ppn: Int) {
