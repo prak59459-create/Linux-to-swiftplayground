@@ -37,3 +37,16 @@ else
   grep -E "error:" build.log | grep -v "failed with a nonzero exit code" | sed 's/\x1b\[[0-9;]*m//g' | sort -u
   exit 1
 fi
+# Swift Playgrounds on the iPad may have an older compiler, which gives up on
+# expressions that newer ones type-check at once ("unable to type-check this
+# expression in reasonable time"). OLD_SWIFTC=<Swift 6.0 toolchain>/usr/bin/swiftc
+# type-checks Core with it too.
+if [ -n "${OLD_SWIFTC:-}" ]; then
+  cd "$REPO/SwiftLinux.swiftpm"
+  if "$OLD_SWIFTC" -typecheck -swift-version 5 -module-name Core $(find Core -name '*.swift' | sort) > "$WORK/old.log" 2>&1; then
+    echo "Core type-check with $("$OLD_SWIFTC" --version 2>&1 | head -1) passed"
+  else
+    grep -E "error:" "$WORK/old.log" | sed 's/\x1b\[[0-9;]*m//g' | sort -u
+    exit 1
+  fi
+fi
